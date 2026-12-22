@@ -1,0 +1,13 @@
+/target/
+/dist/
+
+# Agent planning state. Local working material that names other projects and
+# people, so it must not reach the repo.
+.agents/
+
+# Message stores that tests and `PAGER_DB` runs leave behind.
+*.db
+*.db-wal
+*.db-shm
+
+.DS_Store
