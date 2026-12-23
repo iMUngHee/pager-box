@@ -12,6 +12,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::answer_bar::{Act, Offer, Preview, Situation, offer};
+use crate::art::Art;
 use crate::inbox::{Inbox, Progress};
 use crate::pager::{INBOX_NAME, Origin};
 use crate::rich_text::rich_text;
@@ -409,12 +410,6 @@ impl MailWindow {
     }
 
     /// Whether something was written or chosen for `mail` and not sent.
-    fn has_draft(&self, mail: &Mail, cx: &App) -> bool {
-        let surface = mail.surface.as_ref();
-        surface.is_some_and(|surface| surface.borrow().is_touched())
-            || !self.inbox.read(cx).words(mail.origin()).trim().is_empty()
-    }
-
     fn list(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let inbox = self.inbox.read(cx);
         let now = Timestamp::now();
@@ -505,7 +500,7 @@ impl MailWindow {
         let origin = mail.origin().clone();
         let open = self.open.as_ref().is_some_and(|open| open.origin == origin);
         let new = !inbox.is_seen(&origin);
-        let draft = self.has_draft(mail, cx);
+        let draft = self.inbox.read(cx).has_draft(mail);
         let sending = inbox.progress(&origin) != Progress::Open;
         let failed = !sending && inbox.problem(&origin).is_some();
         let note = if sending {
@@ -621,7 +616,7 @@ impl MailWindow {
         let body = mail.message.body.clone();
         let origin = mail.origin().clone();
         let this = cx.weak_entity();
-        let skip = match (mail.kind, self.has_draft(mail, cx)) {
+        let skip = match (mail.kind, self.inbox.read(cx).has_draft(mail)) {
             (_, true) => "쓴 답을 버리고 넘기기",
             (Kind::Question, false) => "답하지 않고 넘기기",
             (Kind::Notice, false) => "확인",
@@ -996,24 +991,20 @@ impl MailWindow {
     fn blank(&self, cx: &App) -> Vec<AnyElement> {
         let inbox = self.inbox.read(cx);
         let trouble = inbox.trouble();
-        let (icon, title, text) = if let Some(trouble) = trouble {
+        let (art, title, text) = if let Some(trouble) = trouble {
             (
-                IconName::TriangleAlert,
+                Art::Trouble,
                 "문제가 있습니다".into(),
                 Some(trouble.to_string()),
             )
         } else if inbox.is_loading() {
-            (IconName::Inbox, "메일을 읽는 중".to_owned(), None)
+            (Art::Reading, "메일을 읽는 중".to_owned(), None)
         } else if inbox.answered() > 0 {
             let text = format!("이번에 답한 메일 {}개", inbox.answered());
-            (IconName::Check, "모두 답했습니다".into(), Some(text))
+            (Art::Done, "모두 답했습니다".into(), Some(text))
         } else {
             let text = "세션이 보낸 질문이 여기에 나타납니다. 터미널에서 시험해 볼 수 있습니다.";
-            (
-                IconName::Inbox,
-                "받은 메일이 없습니다".into(),
-                Some(text.into()),
-            )
+            (Art::Empty, "받은 메일이 없습니다".into(), Some(text.into()))
         };
         let command = (trouble.is_none() && !inbox.is_loading() && inbox.answered() == 0)
             .then(|| format!("pager send {INBOX_NAME} \"안녕하세요\" --human"));
@@ -1025,7 +1016,7 @@ impl MailWindow {
             .justify_center()
             .gap_2()
             .px(px(34.))
-            .child(Icon::new(icon).size(px(22.)).text_color(rgb(theme::MUTED)))
+            .child(art.draw())
             .child(
                 div()
                     .text_size(theme::READING)
@@ -1327,7 +1318,10 @@ mod tests {
         let has_draft = |cx: &mut VisualTestContext| {
             mail.read_with(cx, |mail, cx| {
                 let origin = &mail.open.as_ref().unwrap().origin;
-                mail.has_draft(mail.inbox.read(cx).mail(origin).unwrap(), cx)
+                {
+                    let inbox = mail.inbox.read(cx);
+                    inbox.has_draft(inbox.mail(origin).unwrap())
+                }
             })
         };
         assert!(!has_draft(cx));

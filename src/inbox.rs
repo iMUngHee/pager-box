@@ -177,6 +177,21 @@ impl Inbox {
         self.words.get(origin).map_or("", String::as_str)
     }
 
+    /// Whether the person wrote or chose something for `mail`.
+    pub fn has_draft(&self, mail: &Mail) -> bool {
+        let surface = mail.surface.as_ref();
+        surface.is_some_and(|surface| surface.borrow().is_touched())
+            || !self.words(mail.origin()).trim().is_empty()
+    }
+
+    /// Whether quitting would lose a draft. An answer on its way is on disk.
+    pub fn has_unsent_drafts(&self) -> bool {
+        Kind::ALL
+            .into_iter()
+            .flat_map(|kind| self.of_kind(kind))
+            .any(|mail| self.progress(mail.origin()) == Progress::Open && self.has_draft(mail))
+    }
+
     pub fn write(&mut self, origin: &Origin, words: String, cx: &mut Context<Self>) {
         if words.is_empty() {
             self.words.remove(origin);
@@ -699,6 +714,7 @@ esac"#;
             inbox.write(&origin(1), "네".into(), cx);
             assert!(inbox.answer(&origin(1), None, cx));
             assert_eq!(inbox.progress(&origin(1)), Progress::Busy);
+            assert!(!inbox.has_unsent_drafts(), "it is on disk");
             assert!(!inbox.answer(&origin(1), None, cx));
             assert!(!inbox.acknowledge(&origin(1), cx));
         });
@@ -962,12 +978,16 @@ esac"#;
         inbox.read_with(cx, |inbox, _| {
             assert_eq!(inbox.trouble(), None);
             assert_eq!(inbox.words(&origin(1)), "쓰던 답");
+            assert!(inbox.has_unsent_drafts());
             assert!(inbox.is_seen(&origin(1)) && !inbox.is_seen(&origin(2)));
         });
         // Read by something else.
         fixture.on("read-1");
         poll(cx);
-        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.words(&origin(1)), ""));
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.words(&origin(1)), "");
+            assert!(!inbox.has_unsent_drafts());
+        });
     }
 
     #[gpui_kit::test]

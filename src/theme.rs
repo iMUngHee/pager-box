@@ -111,6 +111,7 @@ pub fn apply(cx: &mut App) {
 /// The initials of `name` and the background that is always its own.
 pub fn avatar(name: &str) -> impl IntoElement {
     let sum = name.bytes().map(usize::from).sum::<usize>();
+    let color: Hsla = rgb(AVATARS[sum % AVATARS.len()]).into();
     div()
         .size(px(28.))
         .flex_none()
@@ -118,7 +119,12 @@ pub fn avatar(name: &str) -> impl IntoElement {
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(rgb(AVATARS[sum % AVATARS.len()]))
+        // Darker downwards, so white reads at least as well as on the colour.
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(color, 0.),
+            linear_color_stop(color.blend(black().opacity(0.28)), 1.),
+        ))
         .text_color(white())
         .text_size(SMALL)
         .font_weight(FontWeight::SEMIBOLD)

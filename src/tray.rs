@@ -39,7 +39,7 @@ impl Tray {
         ])?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_icon_templated(envelope()?)
+            .with_icon_templated(outline()?)
             .with_tooltip("pager-box")
             .build()?;
 
@@ -60,21 +60,16 @@ impl Tray {
     }
 }
 
-/// An envelope outline. macOS colours template images itself, so only alpha
-/// matters.
-fn envelope() -> Result<Icon> {
-    const SIZE: i32 = 36;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let inside = (3..33).contains(&x) && (7..29).contains(&y);
-            let border = inside && !((6..30).contains(&x) && (10..26).contains(&y));
-            let fold = 10 + (x - 3).min(32 - x) * 2 / 3;
-            let flap = inside && (y - fold).abs() <= 1;
-            rgba.extend([0, 0, 0, if border || flap { 255 } else { 0 }]);
-        }
-    }
-    Ok(Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)?)
+/// The inbox tray of the app icon as an outline. macOS colours template images
+/// itself, so only alpha matters.
+fn outline() -> Result<Icon> {
+    let picture = image::load_from_memory(include_bytes!("../assets/icon/menu-bar.png"))?;
+    let (width, height) = (picture.width(), picture.height());
+    Ok(Icon::from_rgba(
+        picture.into_rgba8().into_raw(),
+        width,
+        height,
+    )?)
 }
 
 #[cfg(test)]
@@ -90,6 +85,6 @@ mod tests {
 
     #[test]
     fn draws_an_icon() {
-        envelope().unwrap();
+        outline().unwrap();
     }
 }

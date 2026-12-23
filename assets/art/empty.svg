@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="160" viewBox="0 0 220 160">
+<defs>
+<radialGradient id="glow"><stop offset="0" stop-color="#5e6ad2" stop-opacity=".2"/><stop offset="1" stop-color="#5e6ad2" stop-opacity="0"/></radialGradient>
+<linearGradient id="tray" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4a4e63"/><stop offset="1" stop-color="#2c2e3b"/></linearGradient>
+<linearGradient id="far" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5963c4"/><stop offset="1" stop-color="#3d4496"/></linearGradient>
+<linearGradient id="near" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8e99fb"/><stop offset="1" stop-color="#6470dc"/></linearGradient>
+<linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#cdd3ff"/></linearGradient>
+<linearGradient id="dark" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3c4a"/><stop offset="1" stop-color="#262833"/></linearGradient>
+</defs>
+<ellipse cx="110" cy="84" rx="110" ry="76" fill="url(#glow)"/>
+<g transform="translate(-18 -54) scale(.25)">
+<rect x="288" y="414" width="448" height="330" rx="56" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#7480d8" stroke-width="10" stroke-dasharray="26 26"/>
+<path d="M222 640Q222 592 270 592H372Q400 592 412 618L420 636Q432 662 460 662H564Q592 662 604 636L612 618Q624 592 652 592H754Q802 592 802 640V720Q802 800 722 800H302Q222 800 222 720Z" fill="url(#tray)"/>
+<path d="M225 640Q225 595 270 595H372Q398 595 409 619L417 637Q430 665 460 665H564Q594 665 607 637L615 619Q626 595 652 595H754Q799 595 799 640" fill="none" stroke="#fff" stroke-opacity=".4" stroke-width="6"/>
+</g>
+</svg>

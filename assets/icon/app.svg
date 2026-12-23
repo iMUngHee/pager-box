@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b2d38"/><stop offset="1" stop-color="#0d0e12"/></linearGradient>
+<radialGradient id="glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#7a86ff" stop-opacity=".6"/><stop offset="1" stop-color="#7a86ff" stop-opacity="0"/></radialGradient>
+<linearGradient id="c1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5963c4"/><stop offset="1" stop-color="#3d4496"/></linearGradient>
+<linearGradient id="c2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8e99fb"/><stop offset="1" stop-color="#6470dc"/></linearGradient>
+<linearGradient id="c3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d5daff"/></linearGradient>
+<linearGradient id="tray" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7d89f7"/><stop offset="1" stop-color="#4650b8"/></linearGradient>
+<filter id="sh" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="-6" stdDeviation="16" flood-color="#05060c" flood-opacity=".5"/></filter>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/><rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#fff" stroke-opacity=".13" stroke-width="5"/>
+<circle cx="512" cy="500" r="380" fill="url(#glow)"/>
+<rect x="322" y="258" width="380" height="380" rx="52" fill="url(#c1)"/>
+<rect x="290" y="318" width="444" height="380" rx="56" fill="url(#c2)" filter="url(#sh)"/>
+<rect x="258" y="384" width="508" height="360" rx="60" fill="url(#c3)" filter="url(#sh)"/>
+<rect x="318" y="444" width="250" height="30" rx="15" fill="#5e6ad2"/><rect x="318" y="500" width="360" height="26" rx="13" fill="#a9b2ee"/>
+<path filter="url(#sh)" d="M222 640 Q222 592 270 592 H372 Q400 592 412 618 L420 636 Q432 662 460 662 H564 Q592 662 604 636 L612 618 Q624 592 652 592 H754 Q802 592 802 640 V720 Q802 800 722 800 H302 Q222 800 222 720Z" fill="url(#tray)"/>
+<path d="M225 640 Q225 595 270 595 H372 Q398 595 409 619 L417 637 Q430 665 460 665 H564 Q594 665 607 637 L615 619 Q626 595 652 595 H754 Q799 595 799 640" fill="none" stroke="#fff" stroke-opacity=".5" stroke-width="6"/>
+</svg>

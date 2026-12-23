@@ -11,7 +11,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -597,9 +597,16 @@ impl SurfaceView {
                     }))
                     .child(picture(image)),
             ),
-            Some(Picture::Refused(reason)) => {
-                frame.child(div().p_3().child(format!("{description}: {reason}")))
-            }
+            Some(Picture::Refused(reason)) => frame
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .child(Icon::empty().path("icons/image-off.svg").size(px(24.)))
+                .child(
+                    div()
+                        .text_center()
+                        .child(format!("{description}: {reason}")),
+                ),
             Some(Picture::Loading) | None => frame.child("사진을 여는 중"),
         }
     }

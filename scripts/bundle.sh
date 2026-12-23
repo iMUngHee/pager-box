@@ -14,7 +14,8 @@ target=$(cargo metadata --no-deps --format-version 1 |
   sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp assets/icon/app.icns "$app/Contents/Resources/app.icns"
 cp "$target/release/pager-box" "$app/Contents/MacOS/pager-box"
 swiftc -O -target "$(uname -m)-apple-macos$min_macos" helper/sign.swift -o "$app/Contents/MacOS/pager-box-sign"
 
@@ -26,6 +27,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>io.github.imunghee.pager-box</string>
   <key>CFBundleName</key><string>pager-box</string>
   <key>CFBundleExecutable</key><string>pager-box</string>
+  <key>CFBundleIconFile</key><string>app</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>

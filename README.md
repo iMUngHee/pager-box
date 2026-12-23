@@ -40,7 +40,8 @@ pager send me "Hello" --human
 | ⌘↩ | Send |
 | E | Close a notice |
 | Esc | Leave the field, close the picture |
-| ⌘W | Close the window; the app stays in the menu bar |
+| ⌘W | Close the window; the app leaves the Dock and stays in the menu bar |
+| ⌘Q | Quit, after asking when an answer is not sent yet; no more notifications until it is opened again |
 
 ## Files
 

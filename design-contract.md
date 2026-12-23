@@ -207,6 +207,8 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 | Spacing | 18 between parts, 34 panel side padding, 720 widest content | derived |
 | Heights | 36 answer bar controls, 32 control, 26 small control, 46 panel header, 52 row | derived |
 | Icons | Lucide outline, 16, stroke 1.75 | departure: shipped with gpui-kit |
+| App icon, menu bar icon | an inbox tray with stacked mail; `assets/icon/*.svg`, drawn by `scripts/icons.sh` | own |
+| Empty states | the same tray, its top sheet showing the state; `assets/art/*.svg` at 220 × 160 | own |
 | Motion | switch and progress only, 150 ms; nothing moves when mail arrives | derived |
 
 ## Component Rules
@@ -257,6 +259,8 @@ week, then the date.
   only questions and reviews raise a notification.
 - 2026-12-23: the inbox, answering and the basic parts come first. Past mail, search, answered
   messages as sent and merged notices are next, and then the own parts.
+- 2026-12-23: the app is in the Dock and the app switcher while its window is open, and only in the
+  menu bar otherwise.
 - Open: the light theme's values.
 - Open: pictures from a remote machine need attachments in pager.
 - Open: signed approval waits for pager 0.10.

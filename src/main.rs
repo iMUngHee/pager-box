@@ -3,6 +3,7 @@
 mod answer_bar;
 #[expect(dead_code, reason = "signs approvals once pager can verify them")]
 mod approval;
+mod art;
 mod inbox;
 mod mail;
 mod media;
@@ -39,6 +40,8 @@ struct Shell {
     /// Whether a window is being opened, which a second request must not
     /// repeat.
     opening: bool,
+    /// Whether the person is being asked if drafts may be lost.
+    asking: bool,
     /// The mail to show once the window that is being opened is there.
     wanted: Option<Origin>,
     /// The mail with a notification on screen.
@@ -47,9 +50,11 @@ struct Shell {
 
 impl Global for Shell {}
 
+actions!(pager_box, [Hide, Quit]);
+
 fn main() {
     let app = gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(art::Assets)
         .with_quit_mode(QuitMode::Explicit);
     app.on_reopen(|cx| show_window(None, cx));
     app.run(|cx| {
@@ -65,7 +70,7 @@ fn start(cx: &mut App) -> Result<()> {
     gpui_kit::init(cx);
     theme::apply(cx);
     mail::bind_keys(cx);
-    cx.set_activation_policy(ActivationPolicy::Accessory);
+    set_menu(cx);
     cx.set_app_identity(APP_ID, "pager-box");
 
     let (tray, commands) = Tray::new().context("cannot create the menu bar item")?;
@@ -101,11 +106,15 @@ fn start(cx: &mut App) -> Result<()> {
         }
     })
     .detach();
+    // Without a window the app stays in the menu bar only.
+    cx.on_window_closed(|cx, _| leave_dock_without_window(cx))
+        .detach();
     cx.set_global(Shell {
         tray,
         inbox,
         window: None,
         opening: false,
+        asking: false,
         wanted: None,
         notified: HashSet::new(),
     });
@@ -114,7 +123,7 @@ fn start(cx: &mut App) -> Result<()> {
         while let Ok(command) = commands.recv().await {
             cx.update(|cx| match command {
                 TrayCommand::Open => show_window(None, cx),
-                TrayCommand::Quit => cx.quit(),
+                TrayCommand::Quit => quit(cx),
             });
         }
     })
@@ -126,6 +135,76 @@ fn start(cx: &mut App) -> Result<()> {
     Ok(())
 }
 
+fn leave_dock_without_window(cx: &mut App) {
+    if cx.windows().is_empty() && !cx.global::<Shell>().opening {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+    }
+}
+
+/// Quits, after asking in the window when a draft would be lost.
+fn quit(cx: &mut App) {
+    let shell = cx.global::<Shell>();
+    if !shell.inbox.read(cx).has_unsent_drafts() {
+        cx.quit();
+        return;
+    }
+    if std::mem::replace(&mut cx.global_mut::<Shell>().asking, true) {
+        return;
+    }
+    show_window(None, cx);
+    let shell = cx.global::<Shell>();
+    if !shell.opening
+        && let Some((handle, _)) = shell.window
+    {
+        ask_to_quit(handle, cx);
+    }
+}
+
+fn ask_to_quit(window: AnyWindowHandle, cx: &mut App) {
+    let answer = window.update(cx, |_, window, cx| {
+        window.prompt(
+            PromptLevel::Warning,
+            "쓰던 답이 있습니다",
+            Some("종료하면 아직 보내지 않은 답이 사라집니다."),
+            &[
+                PromptButton::cancel("계속 쓰기"),
+                PromptButton::new("버리고 종료"),
+            ],
+            cx,
+        )
+    });
+    cx.spawn(async move |cx| {
+        // No answer means that the window closed, which keeps the drafts.
+        let lose = match answer {
+            Ok(answer) => answer.await == Ok(1),
+            Err(_) => false,
+        };
+        cx.update(|cx| {
+            cx.global_mut::<Shell>().asking = false;
+            if lose {
+                cx.quit();
+            }
+        });
+    })
+    .detach();
+}
+
+/// The menu macOS shows while the window is in front.
+fn set_menu(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &Quit, cx| quit(cx));
+    cx.set_menus([Menu::new("pager-box").items([
+        MenuItem::action("창 닫기", mail::CloseWindow),
+        MenuItem::action("pager-box 가리기", Hide),
+        MenuItem::separator(),
+        MenuItem::action("pager-box 종료", Quit),
+    ])]);
+}
+
 /// Each inbox has its own file, so a test inbox never sends another's answers.
 fn outbox_path(home: &std::path::Path, pager: &Pager) -> PathBuf {
     home.join("Library/Application Support/pager-box")
@@ -135,6 +214,10 @@ fn outbox_path(home: &std::path::Path, pager: &Pager) -> PathBuf {
 /// Brings the window forward, opening one if it was closed, and shows `mail`
 /// in it.
 fn show_window(mail: Option<Origin>, cx: &mut App) {
+    // Puts the app in the Dock and the app switcher. It comes before the window
+    // opens, because macOS gives the window of an app outside the Dock no full
+    // screen button, and tiling window managers float such a window.
+    cx.set_activation_policy(ActivationPolicy::Regular);
     cx.activate(true);
     let shell = cx.global_mut::<Shell>();
     if let Some((handle, view)) = shell.window.clone() {
@@ -177,6 +260,7 @@ fn show_window(mail: Option<Origin>, cx: &mut App) {
         cx.update(|cx| {
             let shell = cx.global_mut::<Shell>();
             shell.opening = false;
+            let asking = shell.asking;
             match opened {
                 Ok((handle, view)) => {
                     shell.window = Some((handle, view.downgrade()));
@@ -186,9 +270,16 @@ fn show_window(mail: Option<Origin>, cx: &mut App) {
                             view.update(cx, |view, cx| view.request(&mail, window, cx));
                         });
                     }
+                    if asking {
+                        ask_to_quit(handle, cx);
+                    }
                 }
-                Err(error) => eprintln!("pager-box: cannot open the window: {error:#}"),
+                Err(error) => {
+                    shell.asking = false;
+                    eprintln!("pager-box: cannot open the window: {error:#}");
+                }
             }
+            leave_dock_without_window(cx);
         });
     })
     .detach();
