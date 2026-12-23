@@ -72,9 +72,9 @@ catalog; `own` parts are added by this app's catalog, which extends the basic on
 
 | Object | Create | Open | Edit | Remove | Sort | Find | Select many | Undo | Mouse | Keyboard |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Message | no — sessions create it | yes — list row | no — it is the sender's text | open — pager has no delete for one message | no — needs an answer first, then newest | yes — search field | no — each one is a decision | yes — "Mark unread" for a read notice, kept by the app | yes | yes — J / K, Enter |
+| Message | no — sessions create it | yes — list row | no — it is the sender's text | open — pager has no delete for one message | no — needs an answer first, then newest | yes — search field | no — each one is a decision | yes — "다시 받은 메일로" in past mail, kept by the app | yes | yes — J / K, Enter |
 | Answer | yes — parts and reply field | yes — preview above Send | yes — until sent | yes — by hand, or with the mail | n/a | n/a | n/a | no — the receiver may already have acted; the preview is the safeguard | yes | yes — Tab, Space, ⌘Enter |
-| Session | no — appears with its first mail | yes — filter by sender | no — named by pager | no — owned by pager | no — most recent first | yes — same search field | no | n/a | yes | yes |
+| Session | no — appears with its first mail | yes — unfolds its past mail | no — named by pager | no — owned by pager | no — most recent first | yes — same search field | no | n/a | yes | yes |
 | Picture | no | yes — click to enlarge | yes — add pins | yes — remove a pin | n/a | n/a | n/a | yes — remove a pin | yes | yes — arrows, + / −, Esc |
 | Code, table, diff | no | yes — in place | no | no | yes — table headers | no | yes — table rows, hunks | yes — before sending | yes | yes |
 | Signed approval | no | yes — drawn by the app only | no | n/a | n/a | n/a | no | no — confirmed with Touch ID | yes | yes |
@@ -115,7 +115,8 @@ J1d — Window closed while sending
 
 J2 — Read a notice
 1. Open a notice → it shows "확인" and an optional reply field.
-2. 확인 (E) → it leaves the inbox; "Mark unread" in past mail brings it back.
+2. 확인 (E) → it leaves the inbox; "다시 받은 메일로" in past mail brings it back.
+3. Notices of one session share a row; 확인 closes the ones that are on screen.
 
 J3 — Review a change
 1. Open a review → each hunk has Accept and Reject; the footer counts what is undecided.
@@ -162,12 +163,17 @@ J7 — Find old mail
 - Expected load: about 60 sessions and 1,500 messages in 30 days, up to 240 in a day.
 - Past mail is shown for 30 days. pager never deletes a person's mail, so the app does the cut.
 - pager lists only mail addressed to `me`, so the app keeps its own record of answers: message
-  id, sent text, chosen values, time.
+  id, sent text, chosen values, time. It is a file only the person's account can read, and its
+  entries go after 30 days, except those of mail that is back in the inbox. A past question
+  without an entry shows "보낸 답 기록 없음". Fields the sender marked as hidden are left out of
+  the values, but the text is kept as it was sent.
+- A record that is damaged costs only the damaged lines. The latest original is kept beside it for 30
+  days, and the list says so until the person closes that line.
 
 | State | Shows | Way out |
 | --- | --- | --- |
 | Empty | "받은 메일이 없습니다" and the test command | Copy the command |
-| Search without result | "‘…’와 맞는 메일이 없습니다" | Clear |
+| Search without result | "‘…’ 검색 결과가 없습니다" | "검색어 지우기", Esc |
 | Loading | The previous list; nothing jumps | — |
 | pager failed | Reason at the foot of the list, or in the panel while there is no mail | Tried again every 3 seconds |
 | All answered | "모두 답했습니다" and how many | — |
@@ -178,7 +184,9 @@ J7 — Find old mail
 
 J / K move, Space and Page Down scroll the message (with Shift, and Page Up, back), R or Enter
 in the list starts an answer, ⌘Enter sends, E marks a notice done, Esc
-closes the picture viewer or leaves the field, ⌘W closes the window, ⌘F will search. A key
+closes the picture viewer or leaves the field, ⌘W closes the window, ⌘F searches. In past mail and search
+results J / K move, Enter unfolds a session, and Esc goes back one step. The line that says what an
+answer still needs is a button: it scrolls to that part and marks it. A key
 that is held finishes one message, not the ones after it. New mail never moves the open message
 or takes the focus, and the list keeps the open row in view.
 
@@ -258,10 +266,15 @@ week, then the date.
   mail has its own view.
 - 2026-12-23: past mail is grouped by session and kept 30 days, notices of a session are merged, and
   only questions and reviews raise a notification.
-- 2026-12-23: the inbox, answering and the basic parts come first. Past mail, search, answered
-  messages as sent and merged notices are next, and then the own parts.
+- 2026-12-23: the inbox, answering and the basic parts came first, then past mail, search,
+  answered messages as sent and merged notices. The own parts are next.
 - 2026-12-23: the app is in the Dock and the app switcher while its window is open, and only in the
   menu bar otherwise.
+- 2026-12-23: a session with one past mail shows that mail as its row, without a step to unfold.
+- 2026-12-23: during a search, finishing a mail opens the next result and never one outside the
+  results. A result inside a merged row is marked and scrolled to.
+- 2026-12-23: an answer to a merged row closes the other notices only after pager has the answer.
+- 2026-12-23: a damaged file is news to close, not a failure that takes the panel.
 - Open: the light theme's values.
 - Open: pictures from a remote machine need attachments in pager.
 - Open: signed approval waits for pager 0.10.

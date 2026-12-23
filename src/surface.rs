@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use a2ui_catalog_basic::BasicOptions;
 use a2ui_runtime::{
     ActionScope, CatalogSet, Clock, FixedClock, FunctionRegistry, MessageProcessor, Node, NodeId,
-    NodeState, Prop, StateLimits,
+    NodeState, Pointer, Prop, StateLimits,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -153,6 +153,92 @@ impl Surface {
         Ok(())
     }
 
+    /// What the surface holds, without what a field hid while it was typed.
+    pub fn data(&self) -> Option<Value> {
+        let mut data = self.processor.surface(&self.id)?.data_model().clone();
+        for node in self.nodes() {
+            if kind(node) == Some("TextField")
+                && text(node, "variant") == "obscured"
+                && let Some(path) = written_to(node)
+            {
+                // Fails for a path that holds nothing.
+                let _ = data.delete(path);
+            }
+        }
+        data.get(&Pointer::root()).cloned()
+    }
+
+    /// Puts back what [`Self::data`] returned.
+    pub fn restore(&mut self, data: &Value) -> Result<()> {
+        let update = json!([{"version": "1.0",
+            "updateDataModel": {"surfaceId": self.id, "value": data}}]);
+        self.processor.handle_batch(&update)?;
+        Ok(())
+    }
+
+    /// The input that `button` waits for: the one a failed check reads, or
+    /// else the first empty one.
+    pub fn awaited(&self, button: NodeId) -> Option<NodeId> {
+        let button = self.node(button).filter(|node| is_blocked(node))?;
+        let failed = &button.validation.as_ref()?.errors;
+        let sent = self.processor.surface(&self.id)?;
+        let checks = sent.component(&button.component_id)?.get("checks");
+        let mut paths = Vec::new();
+        for check in checks.and_then(Value::as_array).into_iter().flatten() {
+            let message = check["message"].as_str().unwrap_or_default();
+            if failed.iter().any(|failed| failed == message) {
+                collect_paths(&check["condition"], &mut paths);
+            }
+        }
+        let nodes = self.nodes();
+        let inputs = || nodes.iter().filter(|node| is_input(node));
+        let read = |node: &&&Node| {
+            let path = written_to(node).map(ToString::to_string);
+            // A path without a slash is relative to the button's own data.
+            path.is_some_and(|path| {
+                paths.iter().any(|read| match read.strip_prefix('/') {
+                    Some(_) => path == *read,
+                    None => path == format!("{}/{read}", button.data_path).replace("//", "/"),
+                })
+            })
+        };
+        let named = inputs().find(read);
+        named
+            .or_else(|| inputs().find(|node| is_empty(node)))
+            .map(|node| node.id)
+    }
+
+    /// Whether `below` is `node` or lies inside it.
+    pub fn contains(&self, node: NodeId, below: NodeId) -> bool {
+        let mut next = vec![node];
+        while let Some(id) = next.pop() {
+            if id == below {
+                return true;
+            }
+            for (_, prop) in self.node(id).into_iter().flat_map(|node| &node.props) {
+                collect_children(prop, &mut next);
+            }
+        }
+        false
+    }
+
+    /// Every text on the surface, for finding the message.
+    pub fn texts(&self) -> Vec<String> {
+        let nodes = self.nodes();
+        let texts = nodes.iter().flat_map(|node| {
+            let options = entries(node, "options")
+                .into_iter()
+                .map(|option| field_text(option, "label"));
+            [text(node, "text"), text(node, "label")]
+                .into_iter()
+                .chain(options)
+        });
+        texts
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Whether the person changed anything. Until then an answer holds what
     /// the sender filled in.
     pub fn is_touched(&self) -> bool {
@@ -161,11 +247,7 @@ impl Surface {
 
     /// Whether the person can enter or choose something.
     pub fn has_inputs(&self) -> bool {
-        let inputs = ["TextField", "ChoicePicker", "CheckBox"];
-        let nodes = self.nodes();
-        nodes
-            .iter()
-            .any(|node| kind(node).is_some_and(|kind| inputs.contains(&kind)))
+        self.nodes().into_iter().any(is_input)
     }
 
     /// Whether the message has a part this app does not draw.
@@ -278,6 +360,43 @@ fn collect_children(prop: &Prop, out: &mut Vec<NodeId>) {
             .iter()
             .for_each(|(_, field)| collect_children(field, out)),
         Prop::Plain(_) | Prop::Binding { .. } | Prop::Action(_) => {}
+    }
+}
+
+/// The data paths `condition` reads.
+fn collect_paths(condition: &Value, out: &mut Vec<String>) {
+    match condition {
+        Value::Object(fields) => {
+            if let Some(path) = fields.get("@path").and_then(Value::as_str) {
+                out.push(path.to_owned());
+            }
+            fields.values().for_each(|field| collect_paths(field, out));
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_paths(item, out)),
+        _ => {}
+    }
+}
+
+fn is_input(node: &Node) -> bool {
+    matches!(kind(node), Some("TextField" | "ChoicePicker" | "CheckBox"))
+}
+
+/// Whether the input `node` holds nothing yet.
+fn is_empty(node: &Node) -> bool {
+    match value(node, "value") {
+        Some(Value::String(text)) => text.trim().is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(Value::Bool(on)) => !on,
+        Some(Value::Null) | None => true,
+        Some(_) => false,
+    }
+}
+
+/// Where what the person enters in `node` goes.
+fn written_to(node: &Node) -> Option<&Pointer> {
+    match node.prop("value") {
+        Some(Prop::Binding { write, .. }) => write.as_ref(),
+        _ => None,
     }
 }
 
@@ -471,6 +590,68 @@ pub mod tests {
             action["context"],
             json!({"choice": ["b"], "note": "여백이 더 좋아요"})
         );
+    }
+
+    #[test]
+    fn holds_again_what_was_chosen() {
+        let mut surface = Surface::parse(COMPARE).unwrap();
+        let (pick, note) = (find(&surface, "pick"), find(&surface, "note"));
+        surface.enter(pick, json!(["b"])).unwrap();
+        surface.enter(note, json!("여백")).unwrap();
+        let data = surface.data().unwrap();
+        assert_eq!(data, json!({"pick": ["b"], "note": "여백"}));
+
+        let mut later = Surface::parse(COMPARE).unwrap();
+        later.restore(&data).unwrap();
+        assert_eq!(selected(later.node(find(&later, "pick")).unwrap()), ["b"]);
+        assert_eq!(
+            text(later.node(find(&later, "note")).unwrap(), "value"),
+            "여백"
+        );
+        assert_eq!(later.root(), surface.root(), "the same surface");
+    }
+
+    /// A field for a secret, one for a name, and a button that waits for the
+    /// name.
+    fn form() -> Surface {
+        let read = json!({"@call": "required", "args": {"value": {"@path": "/name"}}});
+        let field = |id: &str, variant: &str| {
+            json!({"id": id, "component": "TextField", "label": id, "variant": variant,
+                "value": {"@path": format!("/{id}")}})
+        };
+        let block = json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": a2ui_catalog_basic::CATALOG_ID,
+            "dataModel": {"secret": "", "name": ""},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["box", "go"]},
+                {"id": "box", "component": "Column", "children": ["secret", "name"]},
+                field("secret", "obscured"), field("name", "shortText"),
+                {"id": "text", "component": "Text", "text": "가기"},
+                {"id": "go", "component": "Button", "child": "text",
+                    "checks": [{"condition": read, "message": "이름을 적어 주세요"}],
+                    "action": {"event": {"name": "go"}}}]}});
+        Surface::parse(&block.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_hidden_field_is_left_out_of_what_is_kept() {
+        let mut surface = form();
+        for id in ["secret", "name"] {
+            surface.enter(find(&surface, id), json!("1234")).unwrap();
+        }
+        assert_eq!(surface.data(), Some(json!({"name": "1234"})));
+    }
+
+    #[test]
+    fn a_blocked_button_names_the_part_it_waits_for() {
+        let mut surface = form();
+        let (go, name) = (find(&surface, "go"), find(&surface, "name"));
+        assert_eq!(surface.awaited(go), Some(name), "not the first empty one");
+        assert!(surface.contains(find(&surface, "box"), name));
+        assert!(!surface.contains(go, name));
+        surface.enter(name, json!("가")).unwrap();
+        assert_eq!(surface.awaited(go), None);
+        assert_eq!(surface.texts(), ["secret", "name", "가기"]);
     }
 
     #[test]

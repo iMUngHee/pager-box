@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The name sessions send to.
 pub const INBOX_NAME: &str = "me";
@@ -36,6 +36,9 @@ pub struct Message {
     pub origin: Origin,
     pub sender_label: String,
     pub created_at: jiff::Timestamp,
+    /// Whether someone is done with it.
+    #[serde(rename = "state", deserialize_with = "is_read")]
+    pub read: bool,
     /// What the sender says this is: `update` unless it chose another.
     pub event_kind: String,
     /// Where an answer goes, or `None` when nothing reaches the sender.
@@ -45,6 +48,31 @@ pub struct Message {
     /// The machine the message came from, or `None` for this one.
     pub src_peer: Option<String>,
     pub body: String,
+}
+
+/// Names a session across machines.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Session {
+    machine: Option<String>,
+    name: String,
+}
+
+impl Message {
+    /// The session that sent it. One no answer can reach is told apart by what
+    /// it called itself.
+    pub fn session(&self) -> Session {
+        let name = self.reply_session.as_ref();
+        Session {
+            machine: self.src_peer.clone(),
+            name: name.unwrap_or(&self.sender_label).clone(),
+        }
+    }
+}
+
+/// pager also has words for a message nobody read: `waiting` and `expired`.
+fn is_read<'de, D: Deserializer<'de>>(state: D) -> Result<bool, D::Error> {
+    let state = String::deserialize(state)?;
+    Ok(matches!(state.as_str(), "seen" | "delivered"))
 }
 
 /// An answer with everything pager needs to store it. pager stores a repeated
@@ -145,13 +173,26 @@ impl Pager {
 
     /// The messages in the inbox that are not read yet, oldest first.
     pub fn list(&self) -> Result<Vec<Message>> {
-        let output = self.run(&["ls", "--waiting", "--json", "--session", &self.session])?;
+        self.listed(&["ls", "--waiting", "--json", "--session", &self.session])
+    }
+
+    /// Every message in the inbox, oldest first.
+    pub fn list_all(&self) -> Result<Vec<Message>> {
+        self.listed(&["ls", "--json", "--session", &self.session])
+    }
+
+    fn listed(&self, args: &[&str]) -> Result<Vec<Message>> {
+        let output = self.run(args)?;
         serde_json::from_slice(&output).context("pager ls printed something unexpected")
     }
 
     /// Reading a message again changes nothing.
-    pub fn mark_read(&self, id: i64) -> Result<()> {
-        self.run(&["read", &id.to_string(), "--session", &self.session])?;
+    pub fn mark_read(&self, ids: &[i64]) -> Result<()> {
+        let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        let mut args = vec!["read"];
+        args.extend(ids.iter().map(String::as_str));
+        args.extend(["--session", &self.session]);
+        self.run(&args)?;
         Ok(())
     }
 
@@ -302,6 +343,7 @@ pub mod tests {
             },
             sender_label: "wede".into(),
             created_at: jiff::Timestamp::UNIX_EPOCH,
+            read: false,
             event_kind: "update".into(),
             reply_to: Some("wede".into()),
             reply_session: Some("s1".into()),
@@ -403,6 +445,25 @@ pub mod tests {
         let (_dir, pager) = fake("echo \"$*\" >&2; exit 1");
         let asked = pager.list().unwrap_err().to_string();
         assert_eq!(asked, "ls --waiting --json --session s");
+        let asked = pager.list_all().unwrap_err().to_string();
+        assert_eq!(asked, "ls --json --session s");
+        let asked = pager.mark_read(&[3, 5]).unwrap_err().to_string();
+        assert_eq!(asked, "read 3 5 --session s");
+    }
+
+    #[test]
+    fn tells_what_nobody_read_yet() {
+        for (state, read) in [
+            ("waiting", false),
+            ("expired", false),
+            ("seen", true),
+            ("delivered", true),
+        ] {
+            let (_dir, pager) = fake(&format!(
+                r#"echo '[{{"id":1,"origin_store":"o","origin_id":9,"sender_label":"a","created_at":"2026-12-23T06:48:31.413Z","state":"{state}","event_kind":"result","src_peer":null,"reply_to":null,"reply_session":null,"body":""}}]'"#
+            ));
+            assert_eq!(pager.list_all().unwrap()[0].read, read, "{state}");
+        }
     }
 
     #[test]

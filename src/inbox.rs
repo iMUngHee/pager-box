@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::*;
+use jiff::Timestamp;
 
 use crate::outbox::{Outbox, Outgoing};
-use crate::pager::{INBOX_NAME, Origin, Pager, Reply, Sent};
+use crate::pager::{INBOX_NAME, Message, Origin, Pager, Reply, Sent};
+use crate::record::{Entry, Outcome, Record};
 use crate::surface::{self, Choice};
 use crate::triage::{Kind, Mail};
 
@@ -46,16 +48,25 @@ pub enum Progress {
     Unknown,
 }
 
+/// Where the inbox keeps what must outlive the app.
+pub struct Files {
+    pub outbox: PathBuf,
+    pub record: PathBuf,
+}
+
 pub struct Inbox {
     pager: Pager,
     root: PathBuf,
     outbox: Outbox,
-    /// The unread mail, newest first.
+    record: Record,
+    /// The unread mail and what was taken back, newest first.
     mails: Vec<Mail>,
     /// What the person wrote below each mail and did not send yet.
     words: HashMap<Origin, String>,
     /// Why the last attempt on a mail failed.
     problems: HashMap<Origin, SharedString>,
+    /// What an answer on its way closes besides its own mail.
+    closed_with: HashMap<Origin, Vec<Origin>>,
     /// The mail a pager command is running for.
     running: HashSet<Origin>,
     /// Mail that is finished here. A listing begun earlier still names it.
@@ -67,6 +78,7 @@ pub struct Inbox {
     list_problem: Option<SharedString>,
     register_problem: Option<SharedString>,
     outbox_problem: Option<SharedString>,
+    record_problem: Option<SharedString>,
     /// What was lost before the app started.
     damaged: Option<SharedString>,
     registered_at: Option<Instant>,
@@ -77,8 +89,10 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    pub fn new(pager: Pager, root: PathBuf, outbox: PathBuf, cx: &mut Context<Self>) -> Self {
-        let (outbox, damaged) = Outbox::open(outbox);
+    pub fn new(pager: Pager, root: PathBuf, files: Files, cx: &mut Context<Self>) -> Self {
+        let (outbox, unsent) = Outbox::open(files.outbox);
+        let (record, forgotten) = Record::open(files.record, Timestamp::now());
+        let damaged: Vec<String> = unsent.into_iter().chain(forgotten).collect();
         // The drafts of an earlier run of the app are gone, except for these.
         let written = outbox.outgoing().iter().map(|out| {
             let (words, _) = surface::split_body(&out.reply.body);
@@ -96,9 +110,11 @@ impl Inbox {
             pager,
             root,
             outbox,
+            record,
             mails: Vec::new(),
             words,
             problems: HashMap::new(),
+            closed_with: HashMap::new(),
             running: HashSet::new(),
             finished: HashSet::new(),
             seen: HashSet::new(),
@@ -106,7 +122,8 @@ impl Inbox {
             list_problem: None,
             register_problem: None,
             outbox_problem: None,
-            damaged: damaged.map(Into::into),
+            record_problem: None,
+            damaged: (!damaged.is_empty()).then(|| damaged.join(" ").into()),
             registered_at: None,
             status: "".into(),
             answered: 0,
@@ -147,7 +164,31 @@ impl Inbox {
             .as_ref()
             .or(self.register_problem.as_ref())
             .or(self.outbox_problem.as_ref())
-            .or(self.damaged.as_ref())
+            .or(self.record_problem.as_ref())
+    }
+
+    /// What was lost before the app started, until the person has read it.
+    pub fn damaged(&self) -> Option<&SharedString> {
+        self.damaged.as_ref()
+    }
+
+    pub fn dismiss_damaged(&mut self, cx: &mut Context<Self>) {
+        self.damaged = None;
+        cx.notify();
+    }
+
+    pub fn pager(&self) -> &Pager {
+        &self.pager
+    }
+
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    /// Whether the person is done with a mail that pager may still list as
+    /// unread.
+    pub fn is_finished(&self, origin: &Origin) -> bool {
+        self.finished.contains(origin)
     }
 
     pub fn is_loading(&self) -> bool {
@@ -201,14 +242,18 @@ impl Inbox {
         cx.notify();
     }
 
-    /// Answers a mail with `choice`, the person's words, or both. Returns
-    /// whether it is on its way.
+    /// Answers the first mail of `row` with `choice`, the person's words, or
+    /// both. Once pager has the answer, the rest of the row is closed too.
+    /// Returns whether it is on its way.
     pub fn answer(
         &mut self,
-        origin: &Origin,
+        row: &[Origin],
         choice: Option<&Choice>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let Some((origin, rest)) = row.split_first() else {
+            return false;
+        };
         let body = surface::answer(choice, self.words(origin));
         if body.is_empty() || self.progress(origin) != Progress::Open {
             return false;
@@ -217,10 +262,14 @@ impl Inbox {
             return false;
         };
         let message = &mail.message;
+        // Words alone say nothing about the parts of the message.
+        let surface = choice.and(mail.surface.as_ref());
+        let data = surface.and_then(|surface| surface.borrow().data());
         let outgoing = Reply::new(message, new_event(message.id), body).map(|reply| Outgoing {
             origin: origin.clone(),
             message: message.id,
             reply,
+            data,
             stored: false,
         });
         let recorded = outgoing.and_then(|outgoing| {
@@ -230,6 +279,9 @@ impl Inbox {
         match recorded {
             Ok(outgoing) => {
                 self.problems.remove(origin);
+                if !rest.is_empty() {
+                    self.closed_with.insert(origin.clone(), rest.to_vec());
+                }
                 self.deliver(outgoing, true, cx);
                 true
             }
@@ -253,52 +305,110 @@ impl Inbox {
     /// Takes an answer that is not sent out of the outbox, and leaves its
     /// draft.
     fn take_back(&mut self, origin: &Origin) {
+        self.closed_with.remove(origin);
         if let Err(error) = self.outbox.remove(origin) {
             self.outbox_problem = Some(format!("{error:#}").into());
         }
     }
 
-    /// Closes a mail without an answer.
-    pub fn acknowledge(&mut self, origin: &Origin, cx: &mut Context<Self>) -> bool {
-        if self.progress(origin) != Progress::Open {
-            return false;
+    /// Closes mail without an answer. Returns whether there was any to close.
+    pub fn acknowledge(&mut self, origins: &[Origin], cx: &mut Context<Self>) -> bool {
+        let open = |mail: &&Mail| {
+            origins.contains(mail.origin()) && self.progress(mail.origin()) == Progress::Open
+        };
+        let mails: Vec<&Mail> = self.mails.iter().filter(open).collect();
+        let done = match mails[..] {
+            [] => return false,
+            [mail] if mail.kind == Kind::Question => "답하지 않고 넘겼습니다".into(),
+            [_] => "확인했습니다".into(),
+            _ => format!("{}개를 확인했습니다", mails.len()),
+        };
+        let mails = mails
+            .iter()
+            .map(|mail| (mail.message.id, mail.origin().clone()));
+        self.close(mails.collect(), Some(done), cx);
+        true
+    }
+
+    /// Marks `mails` as read, and takes them out of the inbox when that worked.
+    /// Then `done` becomes the status.
+    fn close(&mut self, mails: Vec<(i64, Origin)>, done: Option<String>, cx: &mut Context<Self>) {
+        let (ids, origins): (Vec<i64>, Vec<Origin>) = mails.into_iter().unzip();
+        for origin in &origins {
+            self.problems.remove(origin);
+            self.running.insert(origin.clone());
         }
-        let Some(mail) = self.mail(origin) else {
-            return false;
-        };
-        let id = mail.message.id;
-        let done = match mail.kind {
-            Kind::Question => "답하지 않고 넘겼습니다",
-            Kind::Notice => "확인했습니다",
-        };
-        self.problems.remove(origin);
-        self.running.insert(origin.clone());
         cx.notify();
         let pager = self.pager.clone();
         let marked = cx
             .background_executor()
-            .spawn(async move { pager.mark_read(id) });
-        let origin = origin.clone();
+            .spawn(async move { pager.mark_read(&ids) });
         cx.spawn(async move |this, cx| {
             let marked = marked.await;
             // Fails only when the app is shutting down.
             let _ = this.update(cx, |this, cx| {
-                this.running.remove(&origin);
-                match marked {
-                    Ok(()) => {
+                let problem = marked
+                    .err()
+                    .map(|error| SharedString::from(format!("확인하지 못했습니다: {error:#}")));
+                for origin in &origins {
+                    this.running.remove(origin);
+                }
+                if let Some(problem) = problem {
+                    let failed = origins.into_iter().map(|origin| (origin, problem.clone()));
+                    this.problems.extend(failed);
+                } else {
+                    if let Some(done) = done {
                         this.status = done.into();
-                        this.finish(&origin, cx);
                     }
-                    Err(error) => {
-                        let problem = format!("확인하지 못했습니다: {error:#}");
-                        this.problems.insert(origin.clone(), problem.into());
-                        cx.notify();
+                    this.note(&origins, &Outcome::Acknowledged);
+                    for origin in &origins {
+                        this.finish(origin, cx);
                     }
                 }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Puts a finished mail back into the inbox, to be answered again. Returns
+    /// whether it is there.
+    pub fn reopen(&mut self, message: Message, cx: &mut Context<Self>) -> bool {
+        let origin = message.origin.clone();
+        // The read mark of an answer may still be on its way.
+        if self.progress(&origin) != Progress::Open {
+            self.status = "보낸 답을 아직 정리하고 있습니다. 잠시 뒤에 다시 눌러 주세요".into();
+            cx.notify();
+            return false;
+        }
+        if self.mail(&origin).is_none() {
+            self.note(std::slice::from_ref(&origin), &Outcome::TakenBack);
+            self.finished.remove(&origin);
+            self.seen.insert(origin);
+            self.mails.push(Mail::new(message));
+            self.sort();
+            self.status = "받은 메일로 되돌렸습니다".into();
+            cx.notify();
+        }
         true
+    }
+
+    fn sort(&mut self) {
+        self.mails
+            .sort_by_key(|mail| std::cmp::Reverse(mail.message.id));
+    }
+
+    /// Records what became of `origins`.
+    fn note(&mut self, origins: &[Origin], outcome: &Outcome) {
+        let at = Timestamp::now();
+        let entries = origins.iter().map(|origin| Entry {
+            origin: origin.clone(),
+            at,
+            outcome: outcome.clone(),
+        });
+        let failed = self.record.add(entries).err();
+        self.record_problem =
+            failed.map(|error| format!("지난 메일의 기록을 남기지 못했습니다: {error:#}").into());
     }
 
     /// Reads the inbox, and carries on with the answers that are not finished.
@@ -312,10 +422,20 @@ impl Inbox {
         let due = self
             .registered_at
             .is_none_or(|at| at.elapsed() >= REGISTER_EVERY);
+        if due && let Err(error) = self.record.prune(Timestamp::now()) {
+            self.record_problem = Some(format!("{error:#}").into());
+        }
         let (pager, root) = (self.pager.clone(), self.root.clone());
+        // pager lists mail that was taken back as read.
+        let everything = self.record.has_taken_back();
         let listed = cx.background_executor().spawn(async move {
             let registered = due.then(|| pager.register(&root));
-            (registered, pager.list())
+            let listed = if everything {
+                pager.list_all()
+            } else {
+                pager.list()
+            };
+            (registered, listed)
         });
         cx.spawn(async move |this, cx| {
             let (registered, listed) = listed.await;
@@ -335,7 +455,7 @@ impl Inbox {
                 match listed {
                     Ok(messages) => {
                         this.list_problem = None;
-                        this.receive(messages, cx);
+                        this.receive(messages, everything, cx);
                     }
                     Err(error) => {
                         let problem = format!("메일을 읽지 못했습니다: {error:#}");
@@ -347,8 +467,9 @@ impl Inbox {
         })
     }
 
-    /// Takes a listing, oldest first.
-    fn receive(&mut self, messages: Vec<crate::pager::Message>, cx: &mut Context<Self>) {
+    /// Takes a listing, oldest first. It is of the unread mail unless it holds
+    /// `everything`.
+    fn receive(&mut self, messages: Vec<Message>, everything: bool, cx: &mut Context<Self>) {
         let mut known: HashMap<Origin, Mail> = self
             .mails
             .drain(..)
@@ -356,6 +477,9 @@ impl Inbox {
             .collect();
         let mut new = Vec::new();
         for message in messages.into_iter().rev() {
+            if message.read && !self.record.is_taken_back(&message.origin) {
+                continue;
+            }
             // pager has the answer already, and only the read mark is missing.
             let answered = self
                 .outbox
@@ -383,8 +507,14 @@ impl Inbox {
             };
             self.mails.push(mail);
         }
-        for gone in known.keys() {
-            self.forget(gone);
+        for (origin, mail) in known {
+            // The listing began before the mail was taken back.
+            if !everything && self.record.is_taken_back(&origin) {
+                self.mails.push(mail);
+                self.sort();
+            } else {
+                self.forget(&origin);
+            }
         }
         let first = !std::mem::replace(&mut self.listed_once, true);
         for announcement in announce(new, first) {
@@ -404,6 +534,7 @@ impl Inbox {
                 message,
                 reply,
                 stored,
+                ..
             } = outgoing;
             if !stored {
                 let to = reply.to.clone();
@@ -419,7 +550,7 @@ impl Inbox {
             }
             let marked = cx
                 .background_executor()
-                .spawn(async move { pager.mark_read(message) })
+                .spawn(async move { pager.mark_read(&[message]) })
                 .await;
             // Fails only when the app is shutting down.
             let _ = this.update(cx, |this, cx| {
@@ -456,10 +587,34 @@ impl Inbox {
             Sent::Stored { notes } => {
                 self.status = stored_status(to, &notes).into();
                 self.answered += 1;
+                // Before the outbox forgets the answer, so that a crash in
+                // between only records it again.
+                if let Some(out) = self.outbox.get(origin).cloned() {
+                    let outcome = Outcome::Answered {
+                        event: out.reply.event,
+                        body: out.reply.body,
+                        data: out.data,
+                    };
+                    self.note(std::slice::from_ref(origin), &outcome);
+                }
                 if let Err(error) = self.outbox.stored(origin) {
                     self.outbox_problem = Some(format!("{error:#}").into());
                 }
                 self.finish(origin, cx);
+                let rest = self.closed_with.remove(origin).unwrap_or_default();
+                // What the person began to write meanwhile is kept.
+                let is_closed = |mail: &&Mail| {
+                    rest.contains(mail.origin())
+                        && self.progress(mail.origin()) == Progress::Open
+                        && !self.has_draft(mail)
+                };
+                let rest = self.mails.iter().filter(is_closed);
+                let rest: Vec<_> = rest
+                    .map(|mail| (mail.message.id, mail.origin().clone()))
+                    .collect();
+                if !rest.is_empty() {
+                    self.close(rest, None, cx);
+                }
                 return true;
             }
             Sent::Unknown(reason) => {
@@ -561,11 +716,13 @@ pub mod tests {
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::{
-        Announcement, Inbox, Progress, announce, new_event, register_problem, stored_status,
+        Announcement, Files, Inbox, Progress, announce, new_event, register_problem, stored_status,
     };
     use crate::outbox::{Outbox, Outgoing};
     use crate::pager::tests::fake;
     use crate::pager::{Origin, Pager, Reply};
+    use crate::record::{Entry, Outcome};
+    use crate::surface::tests::{COMPARE, find};
     use crate::triage::Kind;
 
     /// Lists messages 1 to `count` until each is read, and logs every answer.
@@ -573,17 +730,22 @@ pub mod tests {
     const PAGER: &str = r#"
 dir=$(dirname "$0")
 case $1 in
-ls) [ -e "$dir/unlistable" ] && { echo "pager: database is locked (5)" >&2; exit 1; }
+ls) echo "$*" >> "$dir/listed"
+    [ -e "$dir/unlistable" ] && { echo "pager: database is locked (5)" >&2; exit 1; }
     sep=''; printf '['
     for id in $(seq 1 $(cat "$dir/count")); do
-      [ -e "$dir/read-$id" ] && continue
+      state=waiting
+      if [ -e "$dir/read-$id" ]; then [ "$2" = --waiting ] && continue; state=seen; fi
       kind=update; [ -e "$dir/notice-$id" ] && kind=result
+      session=s; [ -e "$dir/apart" ] && session=s$id
       to='"a"'; [ -e "$dir/deaf" ] && to=null
       body="\"mail $id\""; [ -e "$dir/body-$id" ] && body=$(cat "$dir/body-$id")
-      printf '%s{"id":%s,"origin_store":"o","origin_id":%s,"sender_label":"a","created_at":"2026-12-23T06:48:31.413Z","event_kind":"%s","reply_to":%s,"reply_session":"s","src_peer":null,"body":%s}' "$sep" $id $id $kind "$to" "$body"
+      printf '%s{"id":%s,"origin_store":"o","origin_id":%s,"sender_label":"a","created_at":"2026-12-23T06:48:31.413Z","state":"%s","event_kind":"%s","reply_to":%s,"reply_session":"%s","src_peer":null,"body":%s}' "$sep" $id $id $state $kind "$to" $session "$body"
       sep=','
     done; printf ']' ;;
-read) [ -e "$dir/unreadable" ] && { echo busy >&2; exit 1; }; touch "$dir/read-$2" ;;
+read) [ -e "$dir/unreadable" ] && { echo busy >&2; exit 1; }
+    echo "$*" >> "$dir/reads"
+    for id in "$@"; do [ "$id" = --session ] && break; touch "$dir/read-$id"; done ;;
 send) echo "$*" >> "$dir/sent"
     [ -e "$dir/killed" ] && kill -9 $$
     [ -e "$dir/taken" ] && exit 4
@@ -632,8 +794,13 @@ esac"#;
         }
 
         pub fn sent(&self) -> Vec<String> {
-            let sent = std::fs::read_to_string(self.path("sent")).unwrap_or_default();
-            sent.lines().map(str::to_owned).collect()
+            self.lines("sent")
+        }
+
+        /// What was logged in the file `name`.
+        pub fn lines(&self, name: &str) -> Vec<String> {
+            let text = std::fs::read_to_string(self.path(name)).unwrap_or_default();
+            text.lines().map(str::to_owned).collect()
         }
 
         pub fn start(&self, cx: &mut TestAppContext) -> Entity<Inbox> {
@@ -645,8 +812,11 @@ esac"#;
         /// The inbox before pager listed anything.
         pub fn start_unlisted(&self, cx: &mut TestAppContext) -> Entity<Inbox> {
             let inbox = cx.new(|cx| {
-                let outbox = self.path("outbox.json");
-                Inbox::new(self.pager.clone(), Path::new("/").into(), outbox, cx)
+                let files = Files {
+                    outbox: self.path("outbox.json"),
+                    record: self.path("record.jsonl"),
+                };
+                Inbox::new(self.pager.clone(), Path::new("/").into(), files, cx)
             });
             let heard = self.heard.clone();
             cx.update(|cx| {
@@ -674,7 +844,7 @@ esac"#;
     fn reply(inbox: &Entity<Inbox>, id: i64, words: &str, cx: &mut TestAppContext) -> bool {
         let sent = inbox.update(cx, |inbox, cx| {
             inbox.write(&origin(id), words.into(), cx);
-            inbox.answer(&origin(id), None, cx)
+            inbox.answer(&[origin(id)], None, cx)
         });
         cx.run_until_parked();
         sent
@@ -684,6 +854,19 @@ esac"#;
         inbox.read_with(cx, |inbox, _| {
             inbox.mails().iter().map(|mail| mail.message.id).collect()
         })
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_closes_the_rest_of_its_row_except_for_drafts(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        let inbox = fixture.start(cx);
+        inbox.update(cx, |inbox, cx| {
+            inbox.write(&origin(3), "네".into(), cx);
+            assert!(inbox.answer(&[origin(3), origin(2), origin(1)], None, cx));
+            inbox.write(&origin(1), "쓰는 중".into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(ids(&inbox, cx), [1]);
     }
 
     #[gpui_kit::test]
@@ -712,11 +895,11 @@ esac"#;
         let inbox = fixture.start(cx);
         inbox.update(cx, |inbox, cx| {
             inbox.write(&origin(1), "네".into(), cx);
-            assert!(inbox.answer(&origin(1), None, cx));
+            assert!(inbox.answer(&[origin(1)], None, cx));
             assert_eq!(inbox.progress(&origin(1)), Progress::Busy);
             assert!(!inbox.has_unsent_drafts(), "it is on disk");
-            assert!(!inbox.answer(&origin(1), None, cx));
-            assert!(!inbox.acknowledge(&origin(1), cx));
+            assert!(!inbox.answer(&[origin(1)], None, cx));
+            assert!(!inbox.acknowledge(&[origin(1)], cx));
         });
         cx.run_until_parked();
         assert_eq!(fixture.sent().len(), 1);
@@ -807,6 +990,7 @@ esac"#;
                 origin: origin(1),
                 message: 1,
                 reply,
+                data: None,
                 stored,
             };
             outbox.add(outgoing).unwrap();
@@ -919,17 +1103,17 @@ esac"#;
             assert_eq!(inbox.of_kind(Kind::Notice).count(), 1);
         });
         fixture.on("unreadable");
-        inbox.update(cx, |inbox, cx| assert!(inbox.acknowledge(&origin(2), cx)));
+        inbox.update(cx, |inbox, cx| assert!(inbox.acknowledge(&[origin(2)], cx)));
         cx.run_until_parked();
         inbox.read_with(cx, |inbox, _| {
             assert!(inbox.problem(&origin(2)).unwrap().contains("busy"));
         });
         fixture.off("unreadable");
-        inbox.update(cx, |inbox, cx| inbox.acknowledge(&origin(2), cx));
+        inbox.update(cx, |inbox, cx| inbox.acknowledge(&[origin(2)], cx));
         cx.run_until_parked();
         assert_eq!(ids(&inbox, cx), [1]);
         inbox.read_with(cx, |inbox, _| assert_eq!(inbox.status(), "확인했습니다"));
-        inbox.update(cx, |inbox, cx| inbox.acknowledge(&origin(1), cx));
+        inbox.update(cx, |inbox, cx| inbox.acknowledge(&[origin(1)], cx));
         cx.run_until_parked();
         inbox.read_with(cx, |inbox, _| {
             assert_eq!(inbox.status(), "답하지 않고 넘겼습니다");
@@ -939,10 +1123,134 @@ esac"#;
     }
 
     #[gpui_kit::test]
+    fn several_notices_are_acknowledged_with_one_command(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        let inbox = fixture.start(cx);
+        fixture.on("unreadable");
+        let both = [origin(1), origin(3)];
+        inbox.update(cx, |inbox, cx| assert!(inbox.acknowledge(&both, cx)));
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| {
+            assert!(both.iter().all(|origin| inbox.problem(origin).is_some()));
+            assert!(inbox.record().of(&origin(1)).is_empty());
+        });
+        fixture.off("unreadable");
+        inbox.update(cx, |inbox, cx| inbox.acknowledge(&both, cx));
+        cx.run_until_parked();
+        assert_eq!(ids(&inbox, cx), [2]);
+        assert_eq!(fixture.lines("reads"), ["read 3 1 --session s"]);
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.status(), "2개를 확인했습니다");
+            for origin in &both {
+                let entries = inbox.record().of(origin);
+                assert_eq!(entries.last().unwrap().outcome, Outcome::Acknowledged);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn records_the_answer_and_what_was_chosen(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        fixture.body(1, &format!("비교\n```a2ui\n{COMPARE}\n```"));
+        fixture.body(2, &format!("비교\n```a2ui\n{COMPARE}\n```"));
+        let inbox = fixture.start(cx);
+        inbox.update(cx, |inbox, cx| {
+            for id in [1, 2] {
+                let surface = inbox.mail(&origin(id)).unwrap().surface.clone().unwrap();
+                let mut surface = surface.borrow_mut();
+                let (pick, send) = (find(&surface, "pick"), find(&surface, "send"));
+                surface.enter(pick, serde_json::json!(["b"])).unwrap();
+                let choice = surface.choice(send).unwrap();
+                drop(surface);
+                inbox.write(&origin(id), "여백 때문에".into(), cx);
+                // The second goes without the choice.
+                assert!(inbox.answer(&[origin(id)], (id == 1).then_some(&choice), cx));
+            }
+        });
+        cx.run_until_parked();
+        // A restart reads the same.
+        for inbox in [inbox, fixture.start(cx)] {
+            inbox.read_with(cx, |inbox, _| {
+                let kept = |id| match inbox.record().of(&origin(id)) {
+                    [
+                        Entry {
+                            outcome: Outcome::Answered { body, data, .. },
+                            ..
+                        },
+                    ] => (body.clone(), data.clone()),
+                    other => panic!("{other:?}"),
+                };
+                let (body, data) = kept(1);
+                assert!(body.starts_with("시안 b 선택. 메모:\n\n여백 때문에\n\n```a2ui"));
+                assert_eq!(data.unwrap()["pick"], serde_json::json!(["b"]));
+                assert_eq!(kept(2), ("여백 때문에".into(), None));
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_finished_mail_can_be_answered_again(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        let inbox = fixture.start(cx);
+        let message = inbox.read_with(cx, |inbox, _| inbox.mails()[1].message.clone());
+        assert!(reply(&inbox, 2, "네", cx));
+        assert_eq!(ids(&inbox, cx), [3, 1]);
+        inbox.update(cx, |inbox, cx| assert!(inbox.reopen(message, cx)));
+        assert_eq!(ids(&inbox, cx), [3, 2, 1], "at its old place");
+        poll(cx);
+        assert_eq!(ids(&inbox, cx), [3, 2, 1]);
+
+        // After a restart pager still lists it as read.
+        let inbox = fixture.start(cx);
+        assert_eq!(ids(&inbox, cx), [3, 2, 1]);
+        assert!(reply(&inbox, 2, "아니요", cx));
+        poll(cx);
+        assert_eq!(ids(&inbox, cx), [3, 1]);
+        assert_eq!(fixture.sent().len(), 2);
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.record().of(&origin(2)).len(), 3);
+        });
+        let last = fixture.lines("listed").pop().unwrap();
+        assert!(
+            last.contains("--waiting"),
+            "all mail is listed only while needed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_that_is_not_finished_keeps_its_mail_away(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = fixture.start(cx);
+        let message = inbox.read_with(cx, |inbox, _| inbox.mails()[0].message.clone());
+        fixture.on("unreadable");
+        reply(&inbox, 1, "네", cx);
+        inbox.update(cx, |inbox, cx| assert!(!inbox.reopen(message, cx)));
+        inbox.read_with(cx, |inbox, _| assert!(inbox.status().contains("잠시 뒤")));
+        assert_eq!(ids(&inbox, cx), [0; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn a_damaged_record_does_not_stop_the_inbox(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        std::fs::write(fixture.path("record.jsonl"), "half").unwrap();
+        let inbox = fixture.start(cx);
+        assert_eq!(ids(&inbox, cx), [1]);
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.trouble(), None, "the app works");
+            let damaged = inbox.damaged().unwrap();
+            assert!(damaged.contains(" record.damaged.jsonl "), "{damaged}");
+        });
+        assert!(reply(&inbox, 1, "네", cx));
+        inbox.read_with(cx, |inbox, _| {
+            assert_eq!(inbox.record().of(&origin(1)).len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_listing_begun_before_does_not_bring_a_mail_back(cx: &mut TestAppContext) {
         let fixture = Fixture::new(2);
         let inbox = fixture.start(cx);
-        inbox.update(cx, |inbox, cx| inbox.acknowledge(&origin(2), cx));
+        inbox.update(cx, |inbox, cx| inbox.acknowledge(&[origin(2)], cx));
         cx.run_until_parked();
         fixture.off("read-2");
         poll(cx);

@@ -47,14 +47,19 @@ impl RenderOnce for Reveal {
                     return;
                 }
                 let Some(child) = bounds.first() else { return };
-                let by = distance(*child, scroll.bounds());
-                if by != px(0.) {
-                    let offset = scroll.offset();
-                    scroll.set_offset(point(offset.x, offset.y + by));
-                    window.request_animation_frame();
-                }
+                bring_into_view(*child, &scroll, window);
             })
             .child(self.child)
+    }
+}
+
+/// Scrolls `scroll` so that `child`, as it was just laid out, can be seen.
+pub fn bring_into_view(child: Bounds<Pixels>, scroll: &ScrollHandle, window: &mut Window) {
+    let by = distance(child, scroll.bounds());
+    if by != px(0.) {
+        let offset = scroll.offset();
+        scroll.set_offset(point(offset.x, offset.y + by));
+        window.request_animation_frame();
     }
 }
 

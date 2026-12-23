@@ -4,14 +4,20 @@ mod answer_bar;
 #[expect(dead_code, reason = "signs approvals once pager can verify them")]
 mod approval;
 mod art;
+mod browse;
+mod files;
 mod inbox;
 mod mail;
 mod media;
+mod message_view;
 mod notify;
 mod outbox;
 mod pager;
+mod past;
+mod record;
 mod reveal;
 mod rich_text;
+mod stack;
 mod surface;
 mod surface_view;
 mod theme;
@@ -23,7 +29,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::*;
-use inbox::Inbox;
+use inbox::{Files, Inbox};
 use mail::MailWindow;
 use pager::{Origin, Pager};
 use tray::{Tray, TrayCommand};
@@ -76,8 +82,8 @@ fn start(cx: &mut App) -> Result<()> {
     let (tray, commands) = Tray::new().context("cannot create the menu bar item")?;
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     let pager = Pager::from_env();
-    let outbox = outbox_path(&home, &pager);
-    let inbox = cx.new(|cx| Inbox::new(pager, home, outbox, cx));
+    let files = files_of(&home, &pager);
+    let inbox = cx.new(|cx| Inbox::new(pager, home, files, cx));
     cx.observe(&inbox, |inbox, cx| {
         let questions = inbox.read(cx).of_kind(Kind::Question).count();
         let listed: HashSet<Origin> = Kind::ALL
@@ -205,10 +211,14 @@ fn set_menu(cx: &mut App) {
     ])]);
 }
 
-/// Each inbox has its own file, so a test inbox never sends another's answers.
-fn outbox_path(home: &std::path::Path, pager: &Pager) -> PathBuf {
-    home.join("Library/Application Support/pager-box")
-        .join(format!("outbox-{}.json", pager.session()))
+/// Each inbox has its own files, so a test inbox never sends another's answers.
+fn files_of(home: &std::path::Path, pager: &Pager) -> Files {
+    let folder = home.join("Library/Application Support/pager-box");
+    let session = pager.session();
+    Files {
+        outbox: folder.join(format!("outbox-{session}.json")),
+        record: folder.join(format!("record-{session}.jsonl")),
+    }
 }
 
 /// Brings the window forward, opening one if it was closed, and shows `mail`

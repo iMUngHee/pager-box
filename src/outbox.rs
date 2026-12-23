@@ -1,13 +1,14 @@
 //! Answers on their way out, kept on disk so that each arrives exactly once.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::files;
 use crate::pager::{Origin, Reply};
 
 /// An answer that is not finished: pager may or may not have it.
@@ -17,6 +18,9 @@ pub struct Outgoing {
     /// The answered message's ID in this machine's store.
     pub message: i64,
     pub reply: Reply,
+    /// What the message's surface held when a button of it answered.
+    #[serde(default)]
+    pub data: Option<Value>,
     /// Whether pager has the answer, so that only marking the message as read
     /// is left.
     pub stored: bool,
@@ -34,17 +38,13 @@ impl Outbox {
         let read = match fs::read(&path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| files::MALFORMED.to_owned()),
         };
         let (outgoing, problem) = match read {
             Ok(outgoing) => (outgoing, None),
             Err(error) => {
-                let aside = path.with_extension("damaged.json");
-                let kept = match fs::rename(&path, &aside) {
-                    Ok(()) => format!("{}에 옮겨 두었습니다", aside.display()),
-                    Err(error) => format!("옮기지도 못했습니다: {error}"),
-                };
-                let problem = format!("보내던 답 기록을 읽지 못했습니다({error}). {kept}");
+                let kept = files::move_aside(&path);
+                let problem = format!("보내던 답 기록을 읽지 못했습니다({error}). {kept}.");
                 (Vec::new(), Some(problem))
             }
         };
@@ -82,24 +82,8 @@ impl Outbox {
     }
 
     fn save(&self) -> Result<()> {
-        let write = || -> Result<()> {
-            if let Some(folder) = self.path.parent() {
-                fs::create_dir_all(folder)?;
-            }
-            // Renamed into place, so a crash leaves the old file or the new one.
-            let draft = self.path.with_extension("tmp");
-            let mut file: File = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&draft)?;
-            file.write_all(&serde_json::to_vec(&self.outgoing)?)?;
-            file.sync_all()?;
-            fs::rename(&draft, &self.path)?;
-            Ok(())
-        };
-        write().with_context(|| format!("{}에 쓰지 못했습니다", self.path.display()))
+        files::replace(&self.path, &serde_json::to_vec(&self.outgoing)?)
+            .with_context(|| format!("{}에 쓰지 못했습니다", self.path.display()))
     }
 }
 
@@ -115,6 +99,7 @@ pub mod tests {
             origin: message("q").origin,
             message: 7,
             reply: reply("네"),
+            data: None,
             stored,
         }
     }
@@ -141,6 +126,16 @@ pub mod tests {
         assert_eq!(read(), [outgoing(true), other.clone()]);
         outbox.remove(&message("q").origin).unwrap();
         assert_eq!(read(), [other]);
+    }
+
+    #[test]
+    fn reads_an_answer_an_earlier_version_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let mut left = serde_json::to_value([outgoing(true)]).unwrap();
+        left[0].as_object_mut().unwrap().remove("data");
+        fs::write(&path, left.to_string()).unwrap();
+        assert_eq!(Outbox::open(path).0.outgoing(), [outgoing(true)]);
     }
 
     #[test]

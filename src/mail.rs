@@ -1,5 +1,7 @@
 //! The window: the list of mail, the open mail, and a way to answer it.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,11 +15,16 @@ use jiff::tz::TimeZone;
 
 use crate::answer_bar::{Act, Offer, Preview, Situation, offer};
 use crate::art::Art;
+use crate::browse::{Browse, Browsed};
 use crate::inbox::{Inbox, Progress};
+use crate::message_view::{
+    self, COLUMN, Line, TITLE_BAR, drag_area, from, heading, key_hints, side,
+};
 use crate::pager::{INBOX_NAME, Origin};
-use crate::rich_text::rich_text;
+use crate::reveal::bring_into_view;
+use crate::stack::stack;
 use crate::surface::Choice;
-use crate::surface_view::{Pressed, SurfaceView, picture};
+use crate::surface_view::{Pressed, SurfaceView};
 use crate::theme;
 use crate::triage::{Kind, Mail, age};
 
@@ -37,6 +44,12 @@ actions!(
         /// Scrolls the open mail by a page.
         PageDown,
         PageUp,
+        /// Moves the keyboard to the search field.
+        Search,
+        /// Moves the keyboard from the search field to what it found.
+        EnterResults,
+        /// Unfolds or folds the session the keyboard is on.
+        Unfold,
         CloseWindow
     ]
 );
@@ -44,11 +57,6 @@ actions!(
 const CONTEXT: &str = "Mail";
 /// Below this the list and the margins shrink.
 const NARROW: Pixels = px(1000.);
-/// Room for the window's own buttons.
-const TITLE_BAR: Pixels = px(46.);
-/// The widest a message gets. The answer bar shares it, so both begin at the
-/// same line.
-const COLUMN: Pixels = px(720.);
 /// As tall as the text field with one line.
 const CONTROL: Pixels = px(36.);
 
@@ -78,13 +86,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Leave, writing),
         KeyBinding::new("cmd-enter", Submit, Some(CONTEXT)),
         KeyBinding::new("cmd-enter", Submit, writing),
+        KeyBinding::new("cmd-f", Search, Some(CONTEXT)),
+        KeyBinding::new("cmd-f", Search, writing),
+        KeyBinding::new("down", EnterResults, Some("MailSearch > Input")),
+        KeyBinding::new("down", OpenNext, Some("PastList")),
+        KeyBinding::new("up", OpenPrevious, Some("PastList")),
+        KeyBinding::new("enter", Unfold, Some("PastList")),
+        KeyBinding::new("space", PageDown, Some("PastList")),
+        KeyBinding::new("shift-space", PageUp, Some("PastList")),
         KeyBinding::new("cmd-w", CloseWindow, Some(CONTEXT)),
     ]);
 }
 
 /// The mail on screen.
 struct Open {
+    /// The newest of the row, which an answer goes to.
     origin: Origin,
+    /// All mail of the row, newest first. More than one only for notices.
+    row: Vec<Origin>,
     /// Its place in the list, for opening its neighbour once it is gone.
     place: usize,
     /// Its place among the children of the list, which include the headings.
@@ -92,10 +111,19 @@ struct Open {
     /// Begins at the top for each mail.
     scroll: ScrollHandle,
     surface: Option<(Entity<SurfaceView>, [Subscription; 2])>,
+    /// The mail of the row that a search found.
+    found: Option<Found>,
+}
+
+struct Found {
+    origin: Origin,
+    /// Whether the panel still has to scroll to it.
+    is_due: Rc<Cell<bool>>,
 }
 
 pub struct MailWindow {
     inbox: Entity<Inbox>,
+    browse: Entity<Browse>,
     open: Option<Open>,
     reply: Entity<TextareaState>,
     focus: FocusHandle,
@@ -109,15 +137,31 @@ pub struct MailWindow {
     finishing_key: Option<Instant>,
     /// Whether the answer on screen was just copied.
     copied: bool,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 5],
 }
 
 impl MailWindow {
     pub fn new(inbox: Entity<Inbox>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let reply = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+        let browse = cx.new(|cx| Browse::new(inbox.clone(), window, cx));
         let subscriptions = [
             cx.observe_in(&inbox, window, |this, _, window, cx| {
                 this.follow(window, cx);
+            }),
+            cx.observe(&browse, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&browse, window, |this, _, event, window, cx| match event {
+                Browsed::Open(origin) => {
+                    this.show(origin, window, cx);
+                    this.point_out(origin);
+                    this.see(window, cx);
+                }
+                Browsed::Closed => {
+                    if let Some(open) = &mut this.open {
+                        open.found = None;
+                    }
+                    this.see(window, cx);
+                }
+                Browsed::Left => window.focus(&this.list_focus, cx),
             }),
             cx.subscribe(&reply, |this, reply, event, cx| {
                 if let (InputEvent::Change, Some(open)) = (event, &this.open) {
@@ -133,6 +177,7 @@ impl MailWindow {
         ];
         let mut this = Self {
             inbox,
+            browse,
             open: None,
             reply,
             focus: cx.focus_handle(),
@@ -149,17 +194,21 @@ impl MailWindow {
         this
     }
 
-    /// The mail in the order of the list.
-    fn order(&self, cx: &App) -> Vec<Origin> {
+    /// The rows of the list, each with its mail, newest first.
+    fn rows(&self, cx: &App) -> Vec<Vec<Origin>> {
         let inbox = self.inbox.read(cx);
-        inbox
-            .of_kind(Kind::Question)
-            .chain(inbox.of_kind(Kind::Notice))
-            .map(|mail| mail.origin().clone())
+        let open = self.open.as_ref().map_or(&[][..], |open| &open.row);
+        // What was written goes to one notice, and stays with it.
+        let is_alone = |mail: &Mail| mail.surface.is_some() || inbox.has_draft(mail);
+        let notices = stack(inbox.of_kind(Kind::Notice), open, is_alone);
+        let questions = inbox.of_kind(Kind::Question).map(|mail| vec![mail]);
+        questions
+            .chain(notices)
+            .map(|row| row.iter().map(|mail| mail.origin().clone()).collect())
             .collect()
     }
 
-    /// The place of the mail at `place` among the children of the list.
+    /// The place of the row at `place` among the children of the list.
     fn item(&self, place: usize, cx: &App) -> usize {
         let questions = self.inbox.read(cx).of_kind(Kind::Question).count();
         place + usize::from(questions > 0) + usize::from(place >= questions)
@@ -172,12 +221,13 @@ impl MailWindow {
         {
             self.show(&wanted, window, cx);
         }
-        let order = self.order(cx);
+        let rows = self.rows(cx);
         let open = self.open.as_ref();
-        let place = open.and_then(|open| order.iter().position(|origin| *origin == open.origin));
+        let place = open.and_then(|open| rows.iter().position(|row| row.contains(&open.origin)));
         let item = place.map_or(0, |place| self.item(place, cx));
         if let (Some(open), Some(place)) = (&mut self.open, place) {
             open.place = place;
+            open.row = rows[place].clone();
             let before = std::mem::replace(&mut open.item, item);
             // Mail that arrives above does not push the open one out of sight.
             // A list the person scrolled away from it stays there.
@@ -191,19 +241,30 @@ impl MailWindow {
         let questions = self.inbox.read(cx).of_kind(Kind::Question).count();
         let done = self.open.take();
         self.advanced_at = done.as_ref().map(|_| cx.background_executor().now());
+        let browse = self.browse.read(cx);
+        if done.is_some() && browse.is_active() && !browse.covers_mail() {
+            // The person goes through the results, not through the inbox.
+            let next = self.browse.update(cx, |browse, cx| browse.next_waiting(cx));
+            if let Some(next) = next {
+                self.show(&next, window, cx);
+                self.point_out(&next);
+                return;
+            }
+        }
         let next = done.map_or(0, |open| open.place);
         // A question left above matters more than a notice below.
-        let last = if questions > 0 {
-            questions
-        } else {
-            order.len()
-        };
-        match order.get(next.min(last.saturating_sub(1))).cloned() {
+        let last = if questions > 0 { questions } else { rows.len() };
+        // One that is being sent or closed is about to leave.
+        let inbox = self.inbox.read(cx);
+        let is_free = |row: &&Vec<Origin>| inbox.progress(&row[0]) != Progress::Busy;
+        let (above, below) = rows.split_at(next.min(last.saturating_sub(1)));
+        let next = below.iter().chain(above.iter().rev()).find(is_free);
+        match next.map(|row| row[0].clone()) {
             Some(origin) => self.show(&origin, window, cx),
             None => {
                 self.reply
                     .update(cx, |reply, cx| reply.set_value("", window, cx));
-                window.focus(&self.list_focus, cx);
+                self.focus_list(window, cx);
             }
         }
         cx.notify();
@@ -212,6 +273,8 @@ impl MailWindow {
     /// Opens the mail a notification is about, once it is listed. It stays
     /// closed when it was answered meanwhile.
     pub fn request(&mut self, origin: &Origin, window: &mut Window, cx: &mut Context<Self>) {
+        self.browse
+            .update(cx, |browse, cx| browse.leave(window, cx));
         self.wanted = Some(origin.clone());
         self.follow(window, cx);
     }
@@ -221,13 +284,15 @@ impl MailWindow {
         if self
             .open
             .as_ref()
-            .is_some_and(|open| open.origin == *origin)
+            .is_some_and(|open| open.row.contains(origin))
         {
             return;
         }
-        let Some(place) = self.order(cx).iter().position(|listed| listed == origin) else {
+        let rows = self.rows(cx);
+        let Some(row) = rows.into_iter().find(|row| row.contains(origin)) else {
             return;
         };
+        let origin = &row[0].clone();
         let inbox = self.inbox.read(cx);
         let Some(mail) = inbox.mail(origin) else {
             return;
@@ -248,15 +313,24 @@ impl MailWindow {
             (view, subscriptions)
         });
         let with_surface = surface.is_some();
-        let item = self.item(place, cx);
         self.copied = false;
         self.open = Some(Open {
             origin: origin.clone(),
-            place,
-            item,
+            row,
+            place: 0,
+            item: 0,
             scroll,
             surface,
+            found: None,
         });
+        // The row that was open may join others now.
+        let rows = self.rows(cx);
+        let place = rows.iter().position(|row| row.contains(origin));
+        let place = place.unwrap_or_default();
+        let item = self.item(place, cx);
+        if let Some(open) = &mut self.open {
+            (open.place, open.item) = (place, item);
+        }
         let placeholder = if with_surface {
             "덧붙일 말"
         } else {
@@ -270,16 +344,55 @@ impl MailWindow {
         self.update_surface(cx);
         self.see(window, cx);
         // A field of the mail before may have had the focus.
-        window.focus(&self.list_focus, cx);
+        self.focus_list(window, cx);
         cx.notify();
     }
 
+    /// Marks `origin` in the open row, and scrolls to it. A mail that is alone
+    /// needs neither.
+    fn point_out(&mut self, origin: &Origin) {
+        if let Some(open) = &mut self.open
+            && open.row.len() > 1
+            && open.row.contains(origin)
+        {
+            open.found = Some(Found {
+                origin: origin.clone(),
+                is_due: Rc::new(Cell::new(true)),
+            });
+        }
+    }
+
+    /// Moves the keyboard to the list on screen, unless the person is
+    /// searching or reads past mail.
+    fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let browse = self.browse.read(cx);
+        if browse.is_typing(window, cx) || browse.covers_mail() {
+            return;
+        }
+        if browse.is_active() {
+            self.browse
+                .update(cx, |browse, cx| browse.focus_list(window, cx));
+        } else {
+            window.focus(&self.list_focus, cx);
+        }
+    }
+
+    /// The open mail, unless past mail is shown in its place.
+    fn on_screen(&self, cx: &App) -> Option<&Open> {
+        let is_covered = self.browse.read(cx).covers_mail();
+        self.open.as_ref().filter(|_| !is_covered)
+    }
+
     fn see(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(open) = &self.open
+        if let Some(open) = self.on_screen(cx)
             && window.is_window_active()
         {
-            let origin = open.origin.clone();
-            self.inbox.update(cx, |inbox, cx| inbox.see(&origin, cx));
+            let row = open.row.clone();
+            self.inbox.update(cx, |inbox, cx| {
+                for origin in &row {
+                    inbox.see(origin, cx);
+                }
+            });
         }
     }
 
@@ -301,13 +414,16 @@ impl MailWindow {
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let order = self.order(cx);
+        if self.browse.read(cx).is_active() {
+            self.browse
+                .update(cx, |browse, cx| browse.step(by, window, cx));
+            return;
+        }
+        let rows = self.rows(cx);
         let place = self.open.as_ref().map_or(0, |open| open.place);
-        if let Some(origin) = place
-            .checked_add_signed(by)
-            .and_then(|place| order.get(place))
-        {
-            self.show(origin, window, cx);
+        let next = place.checked_add_signed(by);
+        if let Some(row) = next.and_then(|place| rows.get(place)) {
+            self.show(&row[0], window, cx);
         }
     }
 
@@ -329,23 +445,29 @@ impl MailWindow {
     }
 
     fn current_offer(&self, window: &Window, cx: &App) -> Option<Offer> {
-        let mail = self.inbox.read(cx).mail(&self.open.as_ref()?.origin)?;
+        let mail = self.inbox.read(cx).mail(&self.on_screen(cx)?.origin)?;
         Some(self.offer(mail, window, cx))
     }
 
-    fn act(&mut self, origin: &Origin, act: Act, cx: &mut Context<Self>) {
+    /// Does `act` for the mail of one row, newest first. All of it was on
+    /// screen, so an answer to the newest closes the rest.
+    fn act(&mut self, row: &[Origin], act: Act, cx: &mut Context<Self>) {
         self.inbox.update(cx, |inbox, cx| match act {
-            Act::Answer(choice) => inbox.answer(origin, choice.as_ref(), cx),
-            Act::Acknowledge => inbox.acknowledge(origin, cx),
+            Act::Answer(choice) => {
+                inbox.answer(row, choice.as_ref(), cx);
+            }
+            Act::Acknowledge => {
+                inbox.acknowledge(row, cx);
+            }
         });
     }
 
     fn act_on_open(&mut self, act: Act, cx: &mut Context<Self>) {
-        if let Some(open) = &self.open {
-            let origin = open.origin.clone();
+        if let Some(open) = self.on_screen(cx) {
+            let row = open.row.clone();
             // A click that was meant for the mail before.
             if !self.just_opened(cx) {
-                self.act(&origin, act, cx);
+                self.act(&row, act, cx);
             }
         }
     }
@@ -365,16 +487,13 @@ impl MailWindow {
         }
     }
 
-    /// Scrolls the open mail by `pages`, less a little to keep one's place.
+    /// Scrolls the mail on screen by `pages`.
     fn turn(&self, pages: f32, cx: &mut Context<Self>) {
-        if let Some(open) = &self.open {
-            let offset = open.scroll.offset();
-            let by = open.scroll.bounds().size.height * 0.85 * pages;
-            let lowest = -open.scroll.max_offset().y;
-            let y = (offset.y - by).max(lowest).min(px(0.));
-            open.scroll.set_offset(point(offset.x, y));
-            cx.notify();
+        match self.on_screen(cx) {
+            Some(open) => message_view::turn(&open.scroll, pages),
+            None => self.browse.update(cx, |browse, cx| browse.turn(pages, cx)),
         }
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,11 +503,20 @@ impl MailWindow {
     }
 
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.open.as_ref().and_then(|open| open.surface.as_ref());
+        let open = self.on_screen(cx);
+        let view = open.and_then(|open| open.surface.as_ref());
         if let Some((view, _)) = view
             && view.read(cx).enlarged().is_some()
         {
             view.update(cx, |view, cx| view.close_enlarged(cx));
+            return;
+        }
+        let browse = self.browse.read(cx);
+        // The first press leaves a field of the mail, and the next the search.
+        if browse.is_active() && (browse.covers_mail() || browse.has_focus(window, cx)) {
+            self.browse.update(cx, |browse, cx| browse.back(window, cx));
+        } else if browse.is_active() {
+            self.focus_list(window, cx);
         } else {
             window.focus(&self.list_focus, cx);
         }
@@ -412,55 +540,35 @@ impl MailWindow {
         }
     }
 
-    /// Whether something was written or chosen for `mail` and not sent.
-    fn list(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn list(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let inbox = self.inbox.read(cx);
         let now = Timestamp::now();
         let zone = TimeZone::system();
         let reached = self.list_focus.is_focused(window) && window.last_input_was_keyboard();
-        let mut rows: Vec<AnyElement> = Vec::new();
+        let rows = self.rows(cx);
+        let mut groups: Vec<AnyElement> = Vec::new();
         for (kind, name) in [(Kind::Question, "답할 메일"), (Kind::Notice, "알림")] {
             let count = inbox.of_kind(kind).count();
             if count == 0 {
                 continue;
             }
-            let heading = div()
-                .flex()
-                .gap_2()
-                .px(px(18.))
-                .pt(px(12.))
-                .pb(px(5.))
-                .text_size(theme::SMALL)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::MUTED))
-                .child(name)
-                .child(count.to_string());
-            rows.push(heading.into_any_element());
-            for mail in inbox.of_kind(kind) {
-                let when = age(mail.message.created_at, now, &zone);
-                rows.push(self.row(mail, inbox, when, reached, cx).into_any_element());
+            groups.push(heading(name, count).into_any_element());
+            let shown = rows.iter().filter_map(|row| {
+                let mails = row.iter().filter_map(|origin| inbox.mail(origin));
+                let mails: Vec<&Mail> = mails.collect();
+                (mails.first()?.kind == kind).then_some(mails)
+            });
+            for row in shown {
+                let when = age(row[0].message.created_at, now, &zone);
+                groups.push(self.row(&row, inbox, when, reached, cx).into_any_element());
             }
         }
-        let trouble = inbox.trouble().cloned();
-        let status = inbox.status().clone();
-        let empty = rows.is_empty();
-        let foot = |color: u32, icon: Option<IconName>, text: SharedString| {
-            div()
-                .flex()
-                .gap_2()
-                .px(px(18.))
-                .py(px(8.))
-                .text_size(theme::SMALL)
-                .text_color(rgb(color))
-                .children(icon.map(|icon| Icon::new(icon).xsmall().mt(px(2.))))
-                .child(div().flex_1().min_w_0().child(text))
-        };
+        let empty = groups.is_empty();
         div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(if narrow { px(260.) } else { px(316.) })
-            .child(drag_area(div().h(TITLE_BAR).flex_none()))
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .id("list")
@@ -474,144 +582,105 @@ impl MailWindow {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .children(rows),
+                    .children(groups),
             )
-            // The panel says it while there is no mail to show.
-            .children(trouble.filter(|_| !empty).map(|trouble| {
-                foot(theme::WARNING, Some(IconName::TriangleAlert), trouble).id("trouble")
-            }))
-            .when(!status.is_empty(), |side| {
-                side.child(foot(theme::MUTED, None, status).id("status"))
+            .children(self.foot(cx))
+            .child(past_entry(cx))
+            .when(!empty, |side| {
+                side.child(key_hints([
+                    ("J", "다음"),
+                    ("K", "이전"),
+                    ("R", "답장"),
+                    ("Space", "내리기"),
+                ]))
             })
-            .when(!empty, |side| side.child(key_hints()))
+    }
+
+    /// What is said below the list on screen: what does not work, and the
+    /// result of the last action.
+    fn foot(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let inbox = self.inbox.read(cx);
+        // The empty panel says it instead.
+        let is_said = self.open.is_none() && !self.browse.read(cx).covers_mail();
+        let trouble = inbox.trouble().filter(|_| !is_said).cloned();
+        let damaged = inbox.damaged().cloned();
+        let status = Some(inbox.status().clone()).filter(|status| !status.is_empty());
+        let foot = |color: u32, icon: Option<IconName>, text: SharedString| {
+            div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .px(px(18.))
+                .py(px(8.))
+                .text_size(theme::SMALL)
+                .text_color(rgb(color))
+                .children(icon.map(|icon| Icon::new(icon).xsmall().mt(px(2.))))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let trouble = trouble
+            .map(|text| foot(theme::WARNING, Some(IconName::TriangleAlert), text).id("trouble"));
+        let damaged = damaged.map(|text| {
+            let close = Button::new("dismiss-damaged")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Close)
+                .tooltip("안내 닫기")
+                .accessibility_label("안내 닫기")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inbox.update(cx, |inbox, cx| inbox.dismiss_damaged(cx));
+                }));
+            foot(theme::WARNING, Some(IconName::TriangleAlert), text)
+                .id("damaged")
+                .child(close)
+        });
+        let status = status.map(|text| foot(theme::MUTED, None, text).id("status"));
+        [trouble, damaged, status]
+            .into_iter()
+            .flatten()
+            .map(IntoElement::into_any_element)
+            .collect()
     }
 
     fn row(
         &self,
-        mail: &Mail,
+        row: &[&Mail],
         inbox: &Inbox,
         when: String,
         reached: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let mail = row[0];
         let origin = mail.origin().clone();
         let open = self.open.as_ref().is_some_and(|open| open.origin == origin);
-        let new = !inbox.is_seen(&origin);
-        let draft = self.inbox.read(cx).has_draft(mail);
-        let sending = inbox.progress(&origin) != Progress::Open;
-        let failed = !sending && inbox.problem(&origin).is_some();
-        let note = if sending {
-            Some(("보내는 중", theme::MUTED))
-        } else if failed {
-            Some(("처리하지 못함", theme::BAD))
-        } else if draft {
-            Some(("작성 중", theme::ACCENT_INK))
-        } else {
-            None
+        let mut notes: Vec<(SharedString, u32)> = Vec::new();
+        if row.len() > 1 {
+            notes.push((format!("외 {}개", row.len() - 1).into(), theme::INK));
+        }
+        notes.extend(message_view::state(inbox, mail));
+        let line = Line {
+            sender: mail.sender(),
+            title: mail.title.clone(),
+            from: from(&mail.sender(), mail.machine()),
+            when,
+            open,
+            reached: open && reached,
+            new: row.iter().any(|mail| !inbox.is_seen(mail.origin())),
+            notes,
+            inside: false,
+            unfolded: None,
         };
-        let label = format!(
-            "{}{}, {}, {when}",
-            if new { "새 메일 " } else { "" },
-            mail.title,
-            mail.sender()
-        );
-        div()
-            .id(("mail", mail.message.id as u64))
-            .role(accesskit::Role::ListBoxOption)
-            .aria_label(label)
-            .aria_selected(open)
-            .flex_none()
-            .flex()
-            .gap(px(10.))
-            .mx_2()
-            .my(px(1.))
-            .px(px(8.))
-            .py(px(7.))
-            .rounded(px(8.))
-            .border_2()
-            .border_color(if open && reached {
-                rgb(theme::ACCENT_INK).into()
-            } else {
-                transparent_black()
-            })
-            .cursor_pointer()
-            .when(open, |row| row.bg(rgb(theme::SELECTED)))
-            .when(!open, |row| row.hover(|row| row.bg(rgb(theme::HOVER))))
-            .child(theme::avatar(&mail.sender()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .line_clamp(2)
-                                    .text_ellipsis()
-                                    .font_weight(if new {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .child(mail.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(theme::SMALL)
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(when),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(theme::SMALL)
-                            .text_color(rgb(theme::MUTED))
-                            .child(div().flex_1().min_w_0().truncate().child(format!(
-                                "{} · {}",
-                                mail.sender(),
-                                mail.machine()
-                            )))
-                            .children(note.map(|(text, color)| {
-                                div().flex_none().text_color(rgb(color)).child(text)
-                            }))
-                            .when(new, |line| {
-                                line.child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(rgb(theme::ACCENT_INK)),
-                                )
-                            }),
-                    ),
-            )
+        line.draw(("mail", mail.message.id as u64))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show(&origin, window, cx);
                 window.focus(&this.list_focus, cx);
             }))
     }
 
-    fn header(&self, mail: &Mail, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let now = Timestamp::now();
-        let when = age(mail.message.created_at, now, &TimeZone::system());
-        let (icon, kind, color) = match mail.kind {
-            Kind::Question => (
-                "icons/message-circle-question-mark.svg",
-                "질문",
-                theme::ACCENT_INK,
-            ),
-            Kind::Notice => ("icons/bell.svg", "알림", theme::MUTED),
-        };
+    /// The menu of the open mail.
+    fn menu(&self, mail: &Mail, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let body = mail.message.body.clone();
-        let origin = mail.origin().clone();
+        let row = self.open.as_ref().map(|open| open.row.clone());
+        let row = row.unwrap_or_default();
         let this = cx.weak_entity();
         let skip = match (mail.kind, self.inbox.read(cx).has_draft(mail)) {
             (_, true) => "쓴 답을 버리고 넘기기",
@@ -619,65 +688,25 @@ impl MailWindow {
             (Kind::Notice, false) => "확인",
         };
         let skippable = self.inbox.read(cx).progress(mail.origin()) == Progress::Open;
-        let menu = Button::new("more")
+        Button::new("more")
             .ghost()
             .small()
             .icon(IconName::Ellipsis)
             .accessibility_label("더 보기")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let (this, body, origin) = (this.clone(), body.clone(), origin.clone());
+                let (this, body, row) = (this.clone(), body.clone(), row.clone());
                 menu.item(PopupMenuItem::new(skip).disabled(!skippable).on_click(
                     move |_, _, cx| {
                         // Fails only when the window closed meanwhile.
                         let _ = this.update(cx, |this, cx| {
-                            this.act(&origin, Act::Acknowledge, cx);
+                            this.act(&row, Act::Acknowledge, cx);
                         });
                     },
                 ))
                 .item(PopupMenuItem::new("본문 복사").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(body.clone()));
                 }))
-            });
-        // Drawn here, outside the message, so that a message cannot pretend to
-        // come from someone else.
-        drag_area(div())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(10.))
-            .h(TITLE_BAR)
-            .pl(px(20.))
-            .pr(px(12.))
-            .border_b_1()
-            .border_color(rgb(theme::LINE))
-            .child(theme::avatar(&mail.sender()))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(mail.sender()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme::MUTED))
-                    .child(format!("{}  {when}", mail.machine())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .text_size(theme::SMALL)
-                    .text_color(rgb(color))
-                    .child(Icon::empty().path(icon).xsmall())
-                    .child(kind),
-            )
-            .child(menu)
+            })
     }
 
     fn bar(
@@ -717,12 +746,17 @@ impl MailWindow {
                 "이 메일에는 아직 보여 드리지 못하는 항목이 있습니다. 그 항목은 고칠 수 없습니다.",
             )
         });
+        let together = self.open.as_ref().map_or(1, |open| open.row.len());
         let as_written = offer.preview == Some(Preview::AsWritten);
         let as_written = as_written.then(|| {
             small()
                 .truncate()
                 .text_color(rgb(theme::MUTED))
-                .child(format!("{to}에게 쓴 글 그대로 보냅니다"))
+                .child(if together > 1 {
+                    format!("{to}에게 쓴 글 그대로 보내고, 알림 {together}개를 모두 확인합니다")
+                } else {
+                    format!("{to}에게 쓴 글 그대로 보냅니다")
+                })
         });
         let preview = match offer.preview {
             Some(Preview::Choice(content)) => Some((format!("{to}에게 보낼 내용"), content)),
@@ -771,10 +805,21 @@ impl MailWindow {
                         }),
                 )
         });
-        let hint = offer
-            .hint
-            .filter(|_| idle)
-            .map(|hint| small().text_color(rgb(theme::MUTED)).child(hint));
+        let view = self.open.as_ref().and_then(|open| open.surface.as_ref());
+        let awaited = view.and_then(|(view, _)| Some((view.clone(), view.read(cx).awaited()?)));
+        let hint = offer.hint.filter(|_| idle).map(|hint| match awaited {
+            Some((view, part)) => div().flex().child(
+                Button::new("missing")
+                    .link()
+                    .small()
+                    .label(hint)
+                    .tooltip("그 항목으로 가기")
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |view, cx| view.lead_to(part, window, cx));
+                    }),
+            ),
+            None => small().text_color(rgb(theme::MUTED)).child(hint),
+        });
         let problem = problem.map(|problem| {
             let color = if idle { theme::BAD } else { theme::WARNING };
             let choice = choice.clone();
@@ -887,105 +932,39 @@ impl MailWindow {
             .as_ref()
             .and_then(|open| open.surface.as_ref())
             .map(|(view, _)| view.clone());
-        let enlarged = view.as_ref().and_then(|view| {
-            let image = view.read(cx).enlarged()?;
-            let view = view.clone();
-            Some(
-                div()
-                    .id("enlarged")
-                    .absolute()
-                    .inset_0()
-                    .overflow_hidden()
-                    .occlude()
-                    .bg(rgb(theme::WINDOW))
-                    .cursor_pointer()
-                    .role(accesskit::Role::Button)
-                    .aria_label("사진 닫기")
-                    .on_click(move |_, _, cx| view.update(cx, |view, cx| view.close_enlarged(cx)))
-                    .child(div().absolute().inset_2().child(picture(&image))),
-            )
-        });
-        let id = mail.message.id as u64;
-        let unreadable = mail.unreadable.as_ref().map(|reason| {
-            div()
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+        let inbox = self.inbox.read(cx);
+        // Taken back, a mail is answered again beside what was sent before.
+        let mut parts = message_view::answers(inbox.record().of(mail.origin()));
+        let newest = message_view::content(mail, view.clone());
+        parts.push(pointed_out(newest, mail.origin(), open));
+        let (now, zone) = (Timestamp::now(), TimeZone::system());
+        for mail in open.row[1..].iter().filter_map(|origin| inbox.mail(origin)) {
+            let when = age(mail.message.created_at, now, &zone);
+            let older = div()
                 .flex()
-                .gap_2()
-                .px_3()
-                .py(px(10.))
-                .rounded(px(10.))
-                .border_1()
+                .flex_col()
+                .gap_1()
+                .pt(px(18.))
+                .border_t_1()
                 .border_color(rgb(theme::LINE))
-                .bg(rgb(theme::BLOCK))
-                .child(
-                    Icon::new(IconName::TriangleAlert)
-                        .xsmall()
-                        .mt(px(3.))
-                        .text_color(rgb(theme::WARNING)),
-                )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .child("이 메일의 화면을 그리지 못했습니다. 글로 답할 수 있습니다.")
-                        .child(
-                            div()
-                                .text_size(theme::SMALL)
-                                .text_color(rgb(theme::MUTED))
-                                .line_clamp(3)
-                                .child(format!("보낸 세션에 알려 줄 이유: {reason}")),
-                        ),
+                        .text_size(theme::SMALL)
+                        .text_color(rgb(theme::MUTED))
+                        .child(when),
                 )
-        });
-        let content = div()
-            .w_full()
-            .max_w(COLUMN)
-            .flex()
-            .flex_col()
-            .gap(px(18.))
-            .children(mail.heading.clone().map(|heading| {
-                div()
-                    .text_size(theme::TITLE)
-                    .line_height(relative(1.35))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(heading)
-            }))
-            .when(!mail.text.is_empty(), |content| {
-                content.child(
-                    div()
-                        .text_size(theme::READING)
-                        .line_height(relative(1.65))
-                        .child(rich_text(("text", id), mail.text.clone())),
-                )
-            })
-            .children(unreadable)
-            .children(view);
-        let side = side(narrow);
+                .child(message_view::content(mail, None).gap(px(10.)));
+            parts.push(pointed_out(older, mail.origin(), open));
+        }
+        let (id, count) = (mail.message.id, open.row.len());
+        let body = message_view::scrolled(id, &open.scroll, narrow, parts, view.as_ref(), cx);
+        let menu = self.menu(mail, cx);
         vec![
-            self.header(mail, cx).into_any_element(),
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    div()
-                        .id(("message", id))
-                        .when_some(self.open.as_ref(), |message, open| {
-                            message.track_scroll(&open.scroll)
-                        })
-                        .size_full()
-                        .overflow_y_scroll()
-                        .child(
-                            div()
-                                .flex()
-                                .justify_center()
-                                .px(side)
-                                .pt(px(22.))
-                                .pb(px(30.))
-                                .child(content),
-                        ),
-                )
-                .children(enlarged)
-                .into_any_element(),
+            message_view::header(mail, count, menu).into_any_element(),
+            body.into_any_element(),
             self.bar(mail, narrow, window, cx).into_any_element(),
         ]
     }
@@ -1051,44 +1030,49 @@ impl MailWindow {
     }
 }
 
-/// The margin beside a message and the answer bar.
-fn side(narrow: bool) -> Pixels {
-    if narrow { px(20.) } else { px(34.) }
+/// Marks `part` when it is the mail of the row that a search found, and scrolls
+/// to it once.
+fn pointed_out(part: Div, origin: &Origin, open: &Open) -> Div {
+    let found = open.found.as_ref().filter(|found| found.origin == *origin);
+    let Some(Found { is_due, .. }) = found else {
+        return part;
+    };
+    let (is_due, scroll) = (is_due.clone(), open.scroll.clone());
+    div()
+        .relative()
+        .on_children_prepainted(move |bounds, window, _| {
+            if let Some(part) = bounds.first()
+                && is_due.take()
+            {
+                bring_into_view(*part, &scroll, window);
+            }
+        })
+        .child(part)
+        .child(
+            div()
+                .absolute()
+                .left(px(-12.))
+                .top_0()
+                .bottom_0()
+                .w(px(2.))
+                .rounded_full()
+                .bg(rgb(theme::ACCENT_INK)),
+        )
 }
 
-/// What the keys of the list do.
-fn key_hints() -> impl IntoElement {
-    let keys = [
-        ("J", "다음"),
-        ("K", "이전"),
-        ("R", "답장"),
-        ("Space", "내리기"),
-    ];
-    div()
-        .flex()
-        .flex_wrap()
-        .gap_x(px(12.))
-        .gap_y_1()
-        .px(px(18.))
-        .py(px(12.))
-        .text_size(theme::SMALL)
-        .text_color(rgb(theme::MUTED))
-        .children(keys.map(|(key, does)| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgb(theme::LINE))
-                        .bg(rgb(theme::FIELD))
-                        .child(key),
-                )
-                .child(does)
-        }))
+/// Leads from the inbox to past mail.
+fn past_entry(cx: &Context<MailWindow>) -> impl IntoElement + use<> {
+    div().flex().flex_none().px(px(10.)).py(px(4.)).child(
+        Button::new("open-past")
+            .ghost()
+            .small()
+            .icon(Icon::empty().path("icons/rotate-ccw-clock.svg"))
+            .label("지난 메일")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.browse
+                    .update(cx, |browse, cx| browse.open_past(window, cx));
+            })),
+    )
 }
 
 /// Whether any of the child at `item` was visible in the last frame.
@@ -1100,18 +1084,6 @@ fn in_sight(scroll: &ScrollHandle, item: usize) -> bool {
     })
 }
 
-/// Lets the window be moved by `area`, which stands in for a title bar.
-fn drag_area(area: Div) -> Stateful<Div> {
-    area.id("title-bar")
-        .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count == 2 {
-                window.titlebar_double_click();
-            } else {
-                window.start_window_move();
-            }
-        })
-}
-
 impl Render for MailWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = window.viewport_size().width < NARROW;
@@ -1120,10 +1092,22 @@ impl Render for MailWindow {
         let panel = {
             let origin = self.open.as_ref().map(|open| open.origin.clone());
             let mail = origin.and_then(|origin| inbox.read(cx).mail(&origin).cloned());
-            match mail {
-                Some(mail) => self.mail(&mail, narrow, window, cx),
-                None => self.blank(cx),
+            if self.browse.read(cx).covers_mail() {
+                self.browse
+                    .update(cx, |browse, cx| browse.draw_panel(narrow, cx))
+            } else {
+                match mail {
+                    Some(mail) => self.mail(&mail, narrow, window, cx),
+                    None => self.blank(cx),
+                }
             }
+        };
+        let list = if self.browse.read(cx).is_active() {
+            let foot = self.foot(cx);
+            self.browse
+                .update(cx, |browse, cx| browse.draw_list(foot, window, cx))
+        } else {
+            vec![self.list(window, cx).into_any_element()]
         };
         div()
             .key_context(CONTEXT)
@@ -1152,7 +1136,7 @@ impl Render for MailWindow {
                 this.step(-1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Write, window, cx| {
-                let origin = this.open.as_ref().map(|open| &open.origin);
+                let origin = this.on_screen(cx).map(|open| &open.origin);
                 let mail = origin.and_then(|origin| this.inbox.read(cx).mail(origin));
                 // Without a name to answer the field is not drawn.
                 if mail.is_some_and(|mail| mail.message.reply_to.is_some()) {
@@ -1162,6 +1146,18 @@ impl Render for MailWindow {
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.turn(1., cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.turn(-1., cx)))
             .on_action(cx.listener(|this, _: &Leave, window, cx| this.leave(window, cx)))
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.browse
+                    .update(cx, |browse, cx| browse.focus_search(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &EnterResults, window, cx| {
+                this.browse
+                    .update(cx, |browse, cx| browse.enter_list(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Unfold, window, cx| {
+                this.browse
+                    .update(cx, |browse, cx| browse.activate(window, cx));
+            }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .flex()
             .size_full()
@@ -1169,7 +1165,15 @@ impl Render for MailWindow {
             .text_color(rgb(theme::INK))
             .text_size(theme::NORMAL)
             .line_height(relative(1.5))
-            .child(self.list(narrow, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(if narrow { px(260.) } else { px(316.) })
+                    .child(self.browse.read(cx).draw_search())
+                    .children(list),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1199,6 +1203,7 @@ mod tests {
     use super::{MailWindow, bind_keys, in_sight};
     use crate::inbox::tests::Fixture;
     use crate::inbox::{Inbox, Progress};
+    use crate::record::Outcome;
     use crate::surface::tests::COMPARE;
 
     /// Opens a window on `inbox`.
@@ -1282,6 +1287,18 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_word_about_a_damaged_file_can_be_closed(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        std::fs::write(fixture.path("record.jsonl"), "half").unwrap();
+        let inbox = fixture.start(cx);
+        cx.run_until_parked();
+        let (_, cx) = open(&inbox, cx);
+        click("dismiss-damaged", cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.damaged(), None));
+        assert!(!is_drawn("dismiss-damaged", cx));
+    }
+
+    #[gpui_kit::test]
     fn a_question_above_comes_before_a_notice_below(cx: &mut TestAppContext) {
         let fixture = Fixture::new(3);
         fixture.on("notice-3");
@@ -1308,6 +1325,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_neighbour_of_a_closed_notice_opens(cx: &mut TestAppContext) {
         let fixture = Fixture::new(3);
+        fixture.on("apart");
         for id in 1..=3 {
             fixture.on(&format!("notice-{id}"));
         }
@@ -1379,6 +1397,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_held_key_finishes_only_one_mail(cx: &mut TestAppContext) {
         let fixture = Fixture::new(3);
+        fixture.on("apart");
         for id in 1..=3 {
             fixture.on(&format!("notice-{id}"));
         }
@@ -1475,6 +1494,393 @@ mod tests {
         assert!(!is_listed(cx));
     }
 
+    /// Makes the first five mails notices of one session.
+    fn notices(fixture: &Fixture) {
+        for id in 1..=5 {
+            fixture.on(&format!("notice-{id}"));
+        }
+    }
+
+    fn row(mail: &Entity<MailWindow>, cx: &mut VisualTestContext) -> Vec<i64> {
+        mail.read_with(cx, |mail, _| {
+            let row = mail.open.as_ref().map(|open| open.row.clone());
+            row.unwrap_or_default()
+                .iter()
+                .map(|origin| origin.id)
+                .collect()
+        })
+    }
+
+    fn refresh(inbox: &Entity<Inbox>, cx: &mut VisualTestContext) {
+        inbox.update(cx, |inbox, cx| inbox.refresh(cx)).detach();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_row_closes_only_the_notices_that_were_shown(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        notices(&fixture);
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(row(&mail, cx), [3, 2, 1]);
+        inbox.read_with(cx, |inbox, _| {
+            assert!(
+                inbox
+                    .mails()
+                    .iter()
+                    .all(|mail| inbox.is_seen(mail.origin()))
+            );
+        });
+        fixture.count(4);
+        refresh(&inbox, cx);
+        assert_eq!(row(&mail, cx), [3, 2, 1], "the new one is not on screen");
+        press("e", cx);
+        assert_eq!(fixture.lines("reads"), ["read 3 2 1 --session s"]);
+        assert_eq!(row(&mail, cx), [4]);
+
+        // Once another row was opened, what waited is merged.
+        fixture.on("notice-6");
+        fixture.count(5);
+        refresh(&inbox, cx);
+        assert_eq!(row(&mail, cx), [4]);
+        press("k", cx);
+        assert_eq!(row(&mail, cx), [5]);
+        fixture.count(6);
+        refresh(&inbox, cx);
+        press("k", cx);
+        assert_eq!(row(&mail, cx), [6, 4]);
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_to_a_row_goes_to_the_newest_and_closes_the_rest(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        notices(&fixture);
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        write("고마워요", cx);
+        press("cmd-enter", cx);
+        assert_eq!(fixture.sent().len(), 1);
+        assert_eq!(shown(&mail, cx), None);
+        inbox.read_with(cx, |inbox, _| {
+            assert!(inbox.mails().is_empty());
+            let entries = |id| {
+                let origin = crate::pager::Origin {
+                    store: "o".into(),
+                    id,
+                };
+                inbox.record().of(&origin)[0].outcome.clone()
+            };
+            assert!(matches!(entries(3), Outcome::Answered { .. }));
+            assert_eq!(entries(1), Outcome::Acknowledged);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_notice_with_a_draft_is_not_merged(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        notices(&fixture);
+        fixture.on("apart");
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        write("쓰는 중", cx);
+        press("escape", cx);
+        // From now on all are of one session.
+        fixture.off("apart");
+        refresh(&inbox, cx);
+        press("j", cx);
+        assert_eq!(row(&mail, cx), [2, 1]);
+        press("k", cx);
+        assert_eq!(row(&mail, cx), [3]);
+    }
+
+    /// What the panel of past mail shows, or `None` for the inbox.
+    fn past(mail: &Entity<MailWindow>, cx: &mut VisualTestContext) -> Option<i64> {
+        mail.read_with(cx, |mail, cx| mail.browse.read(cx).shown_id())
+    }
+
+    fn look_for(text: &str, cx: &mut VisualTestContext) {
+        press("cmd-f", cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn is_drawn(id: &'static str, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn an_answered_mail_is_found_as_it_was_answered(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        fixture.body(2, &format!("비교\n```a2ui\n{COMPARE}\n```"));
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        // An answer with a choice has several lines.
+        let answers = || {
+            let sent = fixture.sent();
+            sent.iter().filter(|line| line.starts_with("send ")).count()
+        };
+        click("pick:b", cx);
+        click("answer", cx);
+        assert_eq!(shown(&mail, cx), Some(1));
+
+        click("open-past", cx);
+        assert!(is_drawn("back", cx) && !is_drawn("answer", cx));
+        press("down", cx);
+        assert_eq!(past(&mail, cx), Some(2), "the only mail of its session");
+        let picked = |cx: &mut VisualTestContext| {
+            mail.read_with(cx, |mail, cx| mail.browse.read(cx).selected("pick"))
+        };
+        assert_eq!(picked(cx), ["b"]);
+        click("pick:a", cx);
+        assert_eq!(picked(cx), ["b"], "nothing in it changes");
+        // The keys of the inbox do not reach the mail behind.
+        for key in ["e", "r", "cmd-enter"] {
+            press(key, cx);
+        }
+        assert_eq!(answers(), 1);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.mails().len(), 1));
+
+        click("reopen", cx);
+        assert_eq!((past(&mail, cx), shown(&mail, cx)), (None, Some(2)));
+        assert!(is_drawn("answer", cx) && !is_drawn("back", cx));
+        pause(cx);
+        write("다시", cx);
+        press("cmd-enter", cx);
+        assert_eq!(answers(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_search_finds_the_inbox_first_and_then_past_mail(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        fixture.on("read-1");
+        fixture.on("read-3");
+        fixture.body(2, "배포할까요?");
+        fixture.body(3, "배포가 끝났습니다");
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        look_for("배포", cx);
+        press("down", cx);
+        assert_eq!((past(&mail, cx), shown(&mail, cx)), (None, Some(2)));
+        assert!(is_drawn("answer", cx), "it can be answered from the search");
+        press("j", cx);
+        assert_eq!(past(&mail, cx), Some(3));
+        press("j", cx);
+        assert_eq!(past(&mail, cx), Some(3), "the other does not match");
+        press("escape", cx);
+        assert_eq!(past(&mail, cx), None);
+        assert!(!is_drawn("back", cx));
+        assert!(is_drawn("open-past", cx));
+        press("j", cx);
+        assert_eq!(shown(&mail, cx), Some(2), "the list has the keyboard");
+
+        look_for("없는 말", cx);
+        assert!(is_drawn("clear-search", cx));
+        click("clear-search", cx);
+        assert!(is_drawn("open-past", cx));
+    }
+
+    #[gpui_kit::test]
+    fn mail_answered_from_a_search_becomes_past_mail(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        look_for("mail", cx);
+        press("down", cx);
+        press("j", cx);
+        assert_eq!(shown(&mail, cx), Some(2));
+        write("네", cx);
+        press("cmd-enter", cx);
+        assert_eq!(shown(&mail, cx), Some(1));
+        // The list still has the keyboard: two in the inbox, then the past.
+        press("j", cx);
+        press("j", cx);
+        press("j", cx);
+        assert_eq!(past(&mail, cx), Some(2));
+        press("escape", cx);
+        assert!(is_drawn("open-past", cx));
+    }
+
+    #[gpui_kit::test]
+    fn typing_another_search_is_not_a_command(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.on("notice-1");
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        look_for("a", cx);
+        assert!(is_drawn("back", cx));
+        press("backspace", cx);
+        assert!(!is_drawn("back", cx));
+        press("e", cx);
+        assert_eq!(shown(&mail, cx), Some(1), "the notice is not closed");
+        press("escape", cx);
+        press("escape", cx);
+        press("e", cx);
+        assert_eq!(shown(&mail, cx), None, "the list has the keyboard again");
+    }
+
+    #[gpui_kit::test]
+    fn what_follows_a_finished_result_is_a_result(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(4);
+        for id in 1..=4 {
+            fixture.on(&format!("notice-{id}"));
+        }
+        fixture.on("apart");
+        fixture.body(1, "배포 하나");
+        fixture.body(3, "배포 둘");
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        look_for("배포", cx);
+        press("down", cx);
+        assert_eq!(shown(&mail, cx), Some(3));
+        press("e", cx);
+        assert_eq!(shown(&mail, cx), Some(1));
+        pause(cx);
+        press("e", cx);
+        assert!(!is_drawn("answer", cx), "no other mail takes its place");
+        pause(cx);
+        press("e", cx);
+        press("cmd-enter", cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.mails().len(), 2));
+    }
+
+    #[gpui_kit::test]
+    fn a_result_in_a_merged_row_is_scrolled_to(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(5);
+        for id in 1..=5 {
+            fixture.on(&format!("notice-{id}"));
+            fixture.body(id, &format!("{id}번\n\n{}", "긴 설명\n\n".repeat(30)));
+        }
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        let offset = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.render_frame(cx));
+            mail.read_with(cx, |mail, _| mail.open.as_ref().unwrap().scroll.offset().y)
+        };
+        assert_eq!(offset(cx), px(0.));
+        look_for("번", cx);
+        press("down", cx);
+        let first = offset(cx);
+        press("j", cx);
+        let second = offset(cx);
+        press("j", cx);
+        assert!(
+            offset(cx) < second && second < first,
+            "{first:?} {second:?}"
+        );
+        assert_eq!(shown(&mail, cx), Some(5), "all in one row");
+        // It stays where the person scrolls it.
+        press("shift-space", cx);
+        let scrolled = offset(cx);
+        assert_eq!(offset(cx), scrolled);
+    }
+
+    #[gpui_kit::test]
+    fn more_rows_go_on_where_the_list_ended(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(103);
+        for id in 1..=103 {
+            fixture.on(&format!("read-{id}"));
+        }
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        click("open-past", cx);
+        press("down", cx);
+        press("enter", cx);
+        for _ in 0..101 {
+            press("j", cx);
+        }
+        assert_eq!(past(&mail, cx), Some(4), "the last before the rest");
+        press("enter", cx);
+        assert_eq!(past(&mail, cx), Some(3));
+        press("j", cx);
+        assert_eq!(past(&mail, cx), Some(2));
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_that_fails_closes_no_other_notice(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        for id in 1..=3 {
+            fixture.on(&format!("notice-{id}"));
+        }
+        fixture.on("refused");
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        write("고마워요", cx);
+        press("cmd-enter", cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.mails().len(), 3));
+        fixture.off("refused");
+        press("cmd-enter", cx);
+        pause(cx);
+        press("cmd-enter", cx);
+        inbox.read_with(cx, |inbox, _| {
+            assert!(inbox.mails().is_empty());
+            assert!(inbox.status().contains("보냈습니다"), "{}", inbox.status());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_session_with_more_mail_unfolds(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        fixture.on("read-1");
+        fixture.on("read-3");
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        click("open-past", cx);
+        press("down", cx);
+        assert_eq!(past(&mail, cx), None);
+        press("j", cx);
+        assert_eq!(past(&mail, cx), None, "it is folded");
+        press("enter", cx);
+        press("j", cx);
+        assert_eq!(past(&mail, cx), Some(3));
+        press("j", cx);
+        assert_eq!(past(&mail, cx), Some(1));
+        press("k", cx);
+        press("k", cx);
+        press("enter", cx);
+        press("j", cx);
+        assert_eq!(past(&mail, cx), None, "folded again");
+    }
+
+    #[gpui_kit::test]
+    fn a_notification_leaves_past_mail(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        click("open-past", cx);
+        let origin = inbox.read_with(cx, |inbox, _| inbox.mails()[1].origin().clone());
+        mail.update_in(cx, |mail, window, cx| mail.request(&origin, window, cx));
+        cx.run_until_parked();
+        assert_eq!(shown(&mail, cx), Some(1));
+        assert!(is_drawn("answer", cx));
+        assert!(is_drawn("open-past", cx));
+    }
+
+    #[gpui_kit::test]
+    fn mail_behind_past_mail_is_not_seen(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        cx.update(|window, _| window.activate_window());
+        click("open-past", cx);
+        fixture.on("read-1");
+        fixture.count(2);
+        refresh(&inbox, cx);
+        let is_seen = |cx: &mut VisualTestContext| {
+            inbox.read_with(cx, |inbox, _| inbox.is_seen(inbox.mails()[0].origin()))
+        };
+        assert!(!is_seen(cx));
+        press("escape", cx);
+        assert!(is_seen(cx));
+    }
+
     #[gpui_kit::test]
     fn a_question_is_not_closed_by_the_key_for_notices(cx: &mut TestAppContext) {
         let fixture = Fixture::new(1);
@@ -1562,6 +1968,36 @@ mod tests {
         let sent = fixture.sent().join("\n");
         assert!(sent.contains("시안 b 선택. 메모:\n\n이걸로 가요"), "{sent}");
         assert!(sent.contains("```a2ui"), "{sent}");
+    }
+
+    #[gpui_kit::test]
+    fn the_hint_leads_to_the_part_that_is_missing(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let long = "긴 설명\n\n".repeat(60);
+        // The part is on a tab that is closed.
+        let block = COMPARE
+            .replace(r#""tabs", "pick", "note""#, r#""tabs", "diff", "note""#)
+            .replace(r#""child": "diff""#, r#""child": "pick""#);
+        fixture.body(1, &format!("{long}```a2ui\n{block}\n```"));
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.mails()[0].unreadable, None));
+        assert!(!is_drawn("pick:b", cx));
+        click("missing", cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bounds = window.find("pick:b").bounds();
+            assert!(bounds.top() > px(0.));
+            assert!(
+                bounds.bottom() < window.viewport_size().height,
+                "{bounds:?}"
+            );
+        });
+        click("pick:b", cx);
+        assert!(!is_drawn("missing", cx));
+        click("answer", cx);
+        assert!(fixture.sent()[0].contains("시안 b 선택"));
     }
 
     #[gpui_kit::test]

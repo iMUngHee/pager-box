@@ -1,6 +1,6 @@
 //! Draws an A2UI surface with this app's own components.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::reveal::reveal;
+use crate::reveal::{bring_into_view, reveal};
 use crate::rich_text::{is_web, open_link, rich_text};
 use crate::surface::{self, Choice, Surface};
 use crate::{media, theme};
@@ -69,6 +69,10 @@ pub struct SurfaceView {
     /// The URL of the picture the person asked to see large.
     enlarged: Option<String>,
     problem: Option<SharedString>,
+    /// The part the person was led to, until something is entered.
+    pointed_out: Option<NodeId>,
+    /// Whether it still has to be brought into view.
+    is_leading: Rc<Cell<bool>>,
     disabled: bool,
 }
 
@@ -92,6 +96,8 @@ impl SurfaceView {
             pictures: HashMap::new(),
             enlarged: None,
             problem: None,
+            pointed_out: None,
+            is_leading: Rc::default(),
             disabled: false,
         };
         this.sync(window, cx);
@@ -120,6 +126,32 @@ impl SurfaceView {
         let label = button_label(&surface, surface.node(id)?);
         let choice = surface.choice(id).map_err(|error| format!("{error:#}"));
         Some(MainButton { label, choice })
+    }
+
+    /// The part the main button waits for.
+    pub fn awaited(&self) -> Option<NodeId> {
+        self.surface.borrow().awaited(self.main_button?)
+    }
+
+    /// Brings `part` into view and marks it.
+    pub fn lead_to(&mut self, part: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let surface = self.surface.clone();
+        let surface = surface.borrow();
+        for node in surface.nodes() {
+            for (index, tab) in surface::entries(node, "tabs").into_iter().enumerate() {
+                if let Some(Prop::Node(child)) = surface::field(tab, "child")
+                    && surface.contains(*child, part)
+                {
+                    self.open_tabs.insert(node.id, index);
+                }
+            }
+        }
+        self.pointed_out = Some(part);
+        self.is_leading.set(true);
+        if let Some((field, _)) = self.fields.get(&part) {
+            field.focus(window, cx);
+        }
+        cx.notify();
     }
 
     /// Whether buttons inside the surface answer.
@@ -290,6 +322,7 @@ impl SurfaceView {
         if self.disabled {
             return;
         }
+        self.pointed_out = None;
         let entered = self.surface.borrow_mut().enter(node, value);
         self.problem = entered
             .err()
@@ -510,7 +543,26 @@ impl SurfaceView {
                 .text_color(muted)
                 .child(message.clone())
         });
-        let content = content.children(failed);
+        let is_pointed_out = self.pointed_out == Some(id);
+        let content = content
+            .children(failed)
+            .when(is_pointed_out, |part| {
+                part.p_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(theme::WARNING))
+            })
+            .when(is_pointed_out && self.is_leading.get(), |part| {
+                let (scroll, is_leading) = (self.scroll.clone(), self.is_leading.clone());
+                part.on_children_prepainted(move |bounds, window, _| {
+                    let whole = bounds.into_iter().reduce(|all, child| all.union(&child));
+                    if let Some(whole) = whole
+                        && is_leading.replace(false)
+                    {
+                        bring_into_view(whole, &scroll, window);
+                    }
+                })
+            });
         match surface::value(node, "weight").and_then(Value::as_f64) {
             Some(weight) if weight > 0. => content
                 .flex_grow(weight as f32)
@@ -679,7 +731,6 @@ impl Field {
         }
     }
 
-    #[cfg(test)]
     fn focus(&self, window: &mut Window, cx: &mut App) {
         match self {
             Field::Line(state) => state.update(cx, |state, cx| state.focus(window, cx)),

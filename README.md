@@ -7,6 +7,8 @@ between coding-agent sessions; pager-box gives the person running them an inbox.
 - The menu bar shows how many questions wait. New questions raise a notification.
 - A message can carry choices, fields and pictures to compare, described in
   [A2UI](https://a2ui.org). You see what the session will read before it is sent.
+- Past mail of 30 days is grouped by session and shows what you answered. Search covers
+  the inbox and past mail.
 - An answer is stored once, even if the app or pager is stopped halfway.
 
 Early work: it is built from source, without an installer. The interface is Korean.
@@ -38,15 +40,27 @@ pager send me "Hello" --human
 | J, K | Next, previous mail |
 | R | Write an answer |
 | ⌘↩ | Send |
-| E | Close a notice |
-| Esc | Leave the field, close the picture |
+| E | Close a notice, or every notice in a merged row |
+| ⌘F | Search |
+| Return | In past mail, unfold a session |
+| Esc | Leave the field, the picture, the search or past mail |
 | ⌘W | Close the window; the app leaves the Dock and stays in the menu bar |
 | ⌘Q | Quit, after asking when an answer is not sent yet; no more notifications until it is opened again |
 
 ## Files
 
-Answers on their way are kept in `~/Library/Application Support/pager-box/` until
-pager has them. Set `PAGER_BOX_SESSION` to use another inbox, for example in tests.
+The app keeps these in `~/Library/Application Support/pager-box/`, readable only by your
+account:
+
+- `outbox-*.json`: answers on their way, until pager has them.
+- `record-*.jsonl`: what you answered or closed; entries are deleted after 30 days,
+  or later when you took the mail back into the inbox. The text of an answer is kept as it
+  was sent, with everything the button of the message put in it. Past mail itself stays in
+  pager.
+- `*.damaged.*`: the original of a file that could not be read. That of a record is deleted
+  after 30 days; that of an outbox stays until you delete it.
+
+Set `PAGER_BOX_SESSION` to use another inbox, for example in tests.
 
 ## Development
 
