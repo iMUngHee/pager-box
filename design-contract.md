@@ -244,6 +244,7 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 - A sender's label is shown alone only when it is the name an answer goes to; otherwise it is
   quoted beside that name.
 - The person can always send only words ("글만 보내기"), also while a choice is missing.
+  When something was chosen, the bar says that it does not go along.
 - An answer that nobody touched says "보낸 쪽이 미리 채운 값 그대로입니다", or "아직 채운 항목이
   없습니다" when nothing was filled in.
 - Without a sentence of the sender, the answer names each input by its label and its value as the

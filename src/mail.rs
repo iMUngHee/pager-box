@@ -766,6 +766,8 @@ impl MailWindow {
                 let surface = surface.borrow();
                 surface.has_inputs() && !surface.is_touched()
             });
+        let is_touched = mail.surface.as_ref();
+        let is_touched = is_touched.is_some_and(|surface| surface.borrow().is_touched());
         let filled_in = mail.surface.as_ref();
         let filled_in = filled_in.is_some_and(|surface| !surface.borrow().is_blank());
         let choice = match &offer.act {
@@ -782,9 +784,13 @@ impl MailWindow {
         let as_written = offer.preview == Some(Preview::AsWritten);
         let as_written = as_written.then(|| {
             small()
+                .id(if is_touched { "left-out" } else { "as-written" })
+                .test_support()
                 .truncate()
                 .text_color(rgb(theme::MUTED))
-                .child(if together > 1 {
+                .child(if is_touched {
+                    format!("{to}에게 쓴 글만 보냅니다. 고른 값은 보내지 않습니다")
+                } else if together > 1 {
                     format!("{to}에게 쓴 글 그대로 보내고, 알림 {together}개를 모두 확인합니다")
                 } else {
                     format!("{to}에게 쓴 글 그대로 보냅니다")
@@ -902,6 +908,13 @@ impl MailWindow {
                         })),
                 )
         });
+        let left_out = (offer.words_alone && is_touched).then(|| {
+            small()
+                .id("left-out")
+                .test_support()
+                .text_color(rgb(theme::MUTED))
+                .child("‘글만 보내기’를 누르면 고른 값은 보내지 않습니다")
+        });
         let words_alone = offer.words_alone.then(|| {
             Button::new("words-alone")
                 .outline()
@@ -934,6 +947,7 @@ impl MailWindow {
             .children(preview)
             .children(as_written)
             .children(hint)
+            .children(left_out)
             .child(
                 div()
                     .flex()
@@ -2204,6 +2218,30 @@ mod tests {
         assert!(sent.contains(r#""name":"가""#), "{sent}");
         assert!(sent.contains(r#""clock":"09:00""#), "{sent}");
         assert!(!sent.contains(r#""other":[]"#), "{sent}");
+    }
+
+    #[gpui_kit::test]
+    fn words_alone_say_that_they_leave_out_what_was_chosen(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.body(1, &format!("비교\n```a2ui\n{COMPARE}\n```"));
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        write("네", cx);
+        assert!(!is_drawn("left-out", cx), "nothing was chosen");
+        click("pick:b", cx);
+        assert!(is_drawn("words-alone", cx) && is_drawn("left-out", cx));
+
+        // The main button sends the words alone while the time is missing.
+        let fixture = Fixture::new(1);
+        fixture.body(1, &form());
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        click("dialog:open", cx);
+        enter("가", cx);
+        press("escape", cx);
+        assert!(!is_drawn("left-out", cx), "no words yet");
+        write("네", cx);
+        assert!(!is_drawn("words-alone", cx) && is_drawn("left-out", cx));
     }
 
     #[gpui_kit::test]
