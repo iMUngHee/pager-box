@@ -299,9 +299,24 @@ mod tests {
         let read = open(&path);
         let count = |id| read.of(&entry(id, 0, Outcome::TakenBack).origin).len();
         assert_eq!([count(1), count(2), count(3)], [0, 1, 2]);
+        let kept = [2, 3].map(|id| entry(id, 0, Outcome::TakenBack).origin);
+        assert_eq!(read.origins(), HashSet::from(kept));
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("old") && text.contains("kept"));
         assert!(!aside.exists());
+    }
+
+    #[test]
+    fn says_when_it_cannot_be_read_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.jsonl");
+        assert_eq!(
+            Record::open(path.clone(), now()).1,
+            None,
+            "there is none yet"
+        );
+        fs::create_dir(&path).unwrap();
+        assert!(Record::open(path, now()).1.is_some());
     }
 
     #[test]

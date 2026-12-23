@@ -40,7 +40,7 @@ pager send me "Hello" --human
 | J, K | Next, previous mail |
 | R | Write an answer |
 | ⌘↩ | Send |
-| E | Close a notice, or every notice in a merged row |
+| E | Close the mail without an answer, or every notice in a merged row. An answer you began stays |
 | ⌘F | Search |
 | Return | In past mail, unfold a session |
 | Esc | Leave the field, the picture, the search or past mail |

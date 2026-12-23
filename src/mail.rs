@@ -33,7 +33,7 @@ actions!(
     [
         /// Does what the main button of the open mail does.
         Submit,
-        /// Closes the open notice.
+        /// Closes the open mail without an answer.
         Acknowledge,
         OpenNext,
         OpenPrevious,
@@ -487,6 +487,30 @@ impl MailWindow {
         }
     }
 
+    /// Closes the mail on screen without an answer. Past mail can bring it
+    /// back, but not what was written, so a draft that can be sent stays.
+    fn pass(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let origin = self.on_screen(cx).map(|open| &open.origin);
+        let inbox = self.inbox.read(cx);
+        let Some(mail) = origin.and_then(|origin| inbox.mail(origin)) else {
+            return;
+        };
+        if inbox.progress(mail.origin()) != Progress::Open {
+            return;
+        }
+        let is_main = self.offer(mail, window, cx).act == Some(Act::Acknowledge);
+        if inbox.has_draft(mail) && !is_main {
+            self.inbox.update(cx, |inbox, cx| {
+                inbox.say(
+                    "쓴 답이 있어 넘기지 않았습니다. 버리고 넘기려면 ⋯ 메뉴를 쓰세요",
+                    cx,
+                );
+            });
+            return;
+        }
+        self.act_on_key(Act::Acknowledge, cx);
+    }
+
     /// Scrolls the mail on screen by `pages`.
     fn turn(&self, pages: f32, cx: &mut Context<Self>) {
         match self.on_screen(cx) {
@@ -591,6 +615,7 @@ impl MailWindow {
                     ("J", "다음"),
                     ("K", "이전"),
                     ("R", "답장"),
+                    ("E", "넘기기"),
                     ("Space", "내리기"),
                 ]))
             })
@@ -1124,13 +1149,7 @@ impl Render for MailWindow {
                     this.finishing_key = None;
                 }
             }))
-            .on_action(cx.listener(|this, _: &Acknowledge, window, cx| {
-                let offer = this.current_offer(window, cx);
-                let is_notice = offer.is_some_and(|offer| offer.act == Some(Act::Acknowledge));
-                if is_notice {
-                    this.act_on_key(Act::Acknowledge, cx);
-                }
-            }))
+            .on_action(cx.listener(|this, _: &Acknowledge, window, cx| this.pass(window, cx)))
             .on_action(cx.listener(|this, _: &OpenNext, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenPrevious, window, cx| {
                 this.step(-1, window, cx);
@@ -1882,13 +1901,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_question_is_not_closed_by_the_key_for_notices(cx: &mut TestAppContext) {
-        let fixture = Fixture::new(1);
+    fn a_question_is_passed_over_unless_an_answer_was_begun(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        fixture.body(1, &format!("비교\n```a2ui\n{COMPARE}\n```"));
         let inbox = fixture.start(cx);
         cx.run_until_parked();
         let (mail, cx) = open(&inbox, cx);
         press("e", cx);
         assert_eq!(shown(&mail, cx), Some(1));
+        assert!(fixture.sent().is_empty());
+        pause(cx);
+        click("pick:b", cx);
+        press("e", cx);
+        assert_eq!(shown(&mail, cx), Some(1), "the choice is not thrown away");
+        inbox.read_with(cx, |inbox, _| {
+            assert!(inbox.status().contains("쓴 답이 있어"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_choice_that_cannot_be_sent_does_not_hold_a_notice(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.on("notice-1");
+        // Without its button.
+        let mut block: serde_json::Value = serde_json::from_str(COMPARE).unwrap();
+        let parts = block.pointer_mut("/0/createSurface/components").unwrap();
+        let parts = parts.as_array_mut().unwrap();
+        parts.retain(|part| part["id"] != "send" && part["id"] != "send_label");
+        let shown_parts = parts[0]["children"].as_array_mut().unwrap();
+        shown_parts.retain(|id| id != "send");
+        fixture.body(1, &format!("비교\n```a2ui\n{block}\n```"));
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        click("pick:b", cx);
+        press("e", cx);
+        assert_eq!(shown(&mail, cx), None);
     }
 
     #[gpui_kit::test]

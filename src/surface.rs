@@ -611,10 +611,13 @@ pub mod tests {
         assert_eq!(later.root(), surface.root(), "the same surface");
     }
 
-    /// A field for a secret, one for a name, and a button that waits for the
-    /// name.
-    fn form() -> Surface {
-        let read = json!({"@call": "required", "args": {"value": {"@path": "/name"}}});
+    fn required(path: &str) -> Value {
+        json!({"@call": "required", "args": {"value": {"@path": path}}})
+    }
+
+    /// A field for a secret, one for a name, and a button that waits for
+    /// `condition`.
+    fn form(condition: &Value) -> Surface {
         let field = |id: &str, variant: &str| {
             json!({"id": id, "component": "TextField", "label": id, "variant": variant,
                 "value": {"@path": format!("/{id}")}})
@@ -628,14 +631,14 @@ pub mod tests {
                 field("secret", "obscured"), field("name", "shortText"),
                 {"id": "text", "component": "Text", "text": "가기"},
                 {"id": "go", "component": "Button", "child": "text",
-                    "checks": [{"condition": read, "message": "이름을 적어 주세요"}],
+                    "checks": [{"condition": condition, "message": "이름을 적어 주세요"}],
                     "action": {"event": {"name": "go"}}}]}});
         Surface::parse(&block.to_string()).unwrap()
     }
 
     #[test]
     fn a_hidden_field_is_left_out_of_what_is_kept() {
-        let mut surface = form();
+        let mut surface = form(&required("/name"));
         for id in ["secret", "name"] {
             surface.enter(find(&surface, id), json!("1234")).unwrap();
         }
@@ -644,7 +647,15 @@ pub mod tests {
 
     #[test]
     fn a_blocked_button_names_the_part_it_waits_for() {
-        let mut surface = form();
+        let both = json!({"@call": "and", "args": {"values": [true, required("/name")]}});
+        // A path without a slash is relative to the data of the button.
+        for condition in [required("name"), both] {
+            let surface = form(&condition);
+            let name = find(&surface, "name");
+            assert_eq!(surface.awaited(find(&surface, "go")), Some(name));
+        }
+
+        let mut surface = form(&required("/name"));
         let (go, name) = (find(&surface, "go"), find(&surface, "name"));
         assert_eq!(surface.awaited(go), Some(name), "not the first empty one");
         assert!(surface.contains(find(&surface, "box"), name));
@@ -652,6 +663,18 @@ pub mod tests {
         surface.enter(name, json!("가")).unwrap();
         assert_eq!(surface.awaited(go), None);
         assert_eq!(surface.texts(), ["secret", "name", "가기"]);
+    }
+
+    #[test]
+    fn a_button_that_waits_for_something_else_names_the_first_empty_part() {
+        let mut surface = form(&required("/elsewhere"));
+        let go = find(&surface, "go");
+        for id in ["secret", "name"] {
+            let part = find(&surface, id);
+            assert_eq!(surface.awaited(go), Some(part));
+            surface.enter(part, json!("가")).unwrap();
+        }
+        assert_eq!(surface.awaited(go), None);
     }
 
     #[test]

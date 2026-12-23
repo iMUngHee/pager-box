@@ -199,6 +199,12 @@ impl Inbox {
         &self.status
     }
 
+    /// Tells the person `text` below the list.
+    pub fn say(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.status = text.into();
+        cx.notify();
+    }
+
     /// How many questions were answered since the app started.
     pub fn answered(&self) -> usize {
         self.answered
@@ -1215,6 +1221,23 @@ esac"#;
             last.contains("--waiting"),
             "all mail is listed only while needed"
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_listing_from_before_does_not_take_back_mail_away(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = fixture.start(cx);
+        let message = inbox.read_with(cx, |inbox, _| inbox.mails()[0].message.clone());
+        reply(&inbox, 1, "네", cx);
+        let listing = inbox.update(cx, |inbox, cx| {
+            // It asks for unread mail only.
+            let listing = inbox.refresh(cx);
+            assert!(inbox.reopen(message, cx));
+            listing
+        });
+        listing.detach();
+        cx.run_until_parked();
+        assert_eq!(ids(&inbox, cx), [1]);
     }
 
     #[gpui_kit::test]

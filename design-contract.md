@@ -183,7 +183,7 @@ J7 — Find old mail
 ## Interaction Model
 
 J / K move, Space and Page Down scroll the message (with Shift, and Page Up, back), R or Enter
-in the list starts an answer, ⌘Enter sends, E marks a notice done, Esc
+in the list starts an answer, ⌘Enter sends, E closes the mail without an answer, Esc
 closes the picture viewer or leaves the field, ⌘W closes the window, ⌘F searches. In past mail and search
 results J / K move, Enter unfolds a session, and Esc goes back one step. The line that says what an
 answer still needs is a button: it scrolls to that part and marks it. A key
@@ -236,7 +236,8 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
   quoted beside that name.
 - The person can always send only words ("글만 보내기"), also while a choice is missing.
 - An answer that nobody touched says "보낸 쪽이 미리 채운 값 그대로입니다".
-- A notice with words in the field becomes an answer; E does nothing then.
+- A notice with words in the field becomes an answer. E never throws away an answer that
+  could be sent; it says so instead.
 - Accept and Reject keep their icon and word; Reject opens a reason field in place.
 
 ## Responsive & Accessibility
@@ -274,6 +275,8 @@ week, then the date.
 - 2026-12-23: during a search, finishing a mail opens the next result and never one outside the
   results. A result inside a merged row is marked and scrolled to.
 - 2026-12-23: an answer to a merged row closes the other notices only after pager has the answer.
+- 2026-12-23: E passes over a question too. Past mail can bring it back, and a key that did nothing
+  looked broken.
 - 2026-12-23: a damaged file is news to close, not a failure that takes the panel.
 - Open: the light theme's values.
 - Open: pictures from a remote machine need attachments in pager.
