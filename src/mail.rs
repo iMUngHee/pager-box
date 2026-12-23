@@ -58,7 +58,7 @@ const CONTEXT: &str = "Mail";
 /// Below this the list and the margins shrink.
 const NARROW: Pixels = px(1000.);
 /// As tall as the text field with one line.
-const CONTROL: Pixels = px(36.);
+const CONTROL: Rems = rems(2.4);
 
 /// Nobody can have read a mail that opened this recently.
 const UNREAD: Duration = Duration::from_millis(400);
@@ -822,7 +822,7 @@ impl MailWindow {
                                 .id("preview")
                                 // Half a line more than four, which shows
                                 // that the text goes on.
-                                .max_h(px(81.))
+                                .max_h(rems(5.2))
                                 .overflow_y_scroll()
                                 .child(content.text),
                         )
@@ -831,7 +831,7 @@ impl MailWindow {
                         .children(content.data.map(|data| {
                             div()
                                 .id("data")
-                                .max_h(px(38.))
+                                .max_h(rems(2.45))
                                 .overflow_y_scroll()
                                 .text_color(rgb(theme::MUTED))
                                 .child(format!("함께 보내는 값: {data}"))
@@ -1069,7 +1069,7 @@ impl MailWindow {
             )
             .children(text.map(|text| {
                 div()
-                    .max_w(px(420.))
+                    .max_w(rems(28.))
                     .text_center()
                     .text_color(rgb(theme::MUTED))
                     .child(text)
@@ -1239,7 +1239,7 @@ impl Render for MailWindow {
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .w(if narrow { px(260.) } else { px(316.) })
+                    .w(if narrow { px(280.) } else { px(340.) })
                     .child(self.browse.read(cx).draw_search())
                     .children(list),
             )

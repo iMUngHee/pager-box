@@ -843,7 +843,7 @@ impl Browse {
             )
             .child(
                 div()
-                    .max_w(px(420.))
+                    .max_w(rems(28.))
                     .text_center()
                     .text_color(rgb(theme::MUTED))
                     .child(text),

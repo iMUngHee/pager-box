@@ -1,5 +1,9 @@
 //! The look: one dark palette, handed to the component library.
 
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
@@ -24,19 +28,67 @@ pub const GOOD: u32 = 0x5fc992;
 pub const WARNING: u32 = 0xe5b567;
 pub const BAD: u32 = 0xf28b82;
 
-pub const TITLE: Pixels = px(21.);
-pub const READING: Pixels = px(14.);
-pub const NORMAL: Pixels = px(13.);
-pub const SMALL: Pixels = px(12.);
+/// The size that everything else follows, from the smallest to the largest.
+const TEXT_SIZES: [f32; 7] = [13., 15., USUAL, 19., 21., 24., 27.];
+const USUAL: f32 = 17.;
+
+// In pixels at the usual size. Korean needs more of them than Latin letters.
+pub const TITLE: Rems = rems(23. / USUAL);
+pub const READING: Rems = rems(16. / USUAL);
+pub const NORMAL: Rems = rems(15. / USUAL);
+pub const SMALL: Rems = rems(13. / USUAL);
 
 /// Backgrounds of the senders' initials. White reads on each at 4.5:1.
 const AVATARS: [u32; 6] = [0x3f6fc4, 0xa85526, 0x2c7a5d, 0x7257bd, 0xa94668, 0x5b6570];
+
+/// How the person changes the size of the text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Resize {
+    Larger,
+    Smaller,
+    Usual,
+}
+
+fn resized(size: f32, by: Resize) -> f32 {
+    let mut sizes = TEXT_SIZES.into_iter();
+    match by {
+        Resize::Larger => sizes.find(|next| *next > size),
+        Resize::Smaller => sizes.rfind(|next| *next < size),
+        Resize::Usual => Some(USUAL),
+    }
+    .unwrap_or(size)
+}
+
+/// The size that `kept` names, if the app offers it.
+fn size_of(kept: &str) -> Option<f32> {
+    let kept: f32 = kept.trim().parse().ok()?;
+    TEXT_SIZES.into_iter().find(|size| *size == kept)
+}
+
+/// Takes the size of the text that `file` keeps.
+pub fn restore_text_size(file: &Path, cx: &mut App) {
+    // No file means that nobody changed it.
+    if let Some(size) = fs::read_to_string(file).ok().as_deref().and_then(size_of) {
+        Theme::update(cx, |theme| theme.font_size = px(size));
+    }
+}
+
+/// Changes the size of all text and keeps it in `file`.
+pub fn resize_text(by: Resize, file: &Path, cx: &mut App) -> Result<()> {
+    let size = resized(Theme::global(cx).font_size.into(), by);
+    Theme::update(cx, |theme| theme.font_size = px(size));
+    cx.refresh_windows();
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(file, size.to_string()).context("cannot keep the size of the text")
+}
 
 pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
         // The library sizes its text in rems of this: 0.875 of it is NORMAL.
-        theme.font_size = px(15.);
+        theme.font_size = px(USUAL);
         theme.radius = px(6.);
         theme.radius_lg = px(10.);
         let colors = &mut theme.colors;
@@ -117,7 +169,7 @@ pub fn avatar(name: &str) -> impl IntoElement {
     let sum = name.bytes().map(usize::from).sum::<usize>();
     let color: Hsla = rgb(AVATARS[sum % AVATARS.len()]).into();
     div()
-        .size(px(28.))
+        .size(rems(1.75))
         .flex_none()
         .flex()
         .items_center()
@@ -156,9 +208,22 @@ fn initials(name: &str) -> String {
 mod tests {
     // Not `super::*`: it would bring in GPUI's `test`, shadowing the built-in one.
     use super::{
-        ACCENT, ACCENT_INK, AVATARS, BAD, BLOCK, EDGE, FIELD, GOOD, INK, MUTED, PANEL, SELECTED,
-        WARNING, WINDOW, initials,
+        ACCENT, ACCENT_INK, AVATARS, BAD, BLOCK, EDGE, FIELD, GOOD, INK, MUTED, PANEL, Resize,
+        SELECTED, WARNING, WINDOW, initials, resized, size_of,
     };
+
+    #[test]
+    fn the_text_grows_and_shrinks_in_steps() {
+        assert_eq!(resized(17., Resize::Larger), 19.);
+        assert_eq!(resized(17., Resize::Smaller), 15.);
+        assert_eq!(resized(27., Resize::Larger), 27.);
+        assert_eq!(resized(13., Resize::Smaller), 13.);
+        assert_eq!(resized(24., Resize::Usual), 17.);
+        assert_eq!(size_of("19\n"), Some(19.));
+        for unusable in ["", "18", "900", "NaN", "크게"] {
+            assert_eq!(size_of(unusable), None, "{unusable}");
+        }
+    }
 
     fn luminance(color: u32) -> f64 {
         let channel = |shift: u32| {

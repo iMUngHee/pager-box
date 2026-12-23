@@ -53,7 +53,7 @@ pub fn rank(rank: NodeId, name: &str, entries: Vec<Entry>, on_move: Option<Move>
             .gap(px(10.))
             .pl(px(10.))
             .pr(px(6.))
-            .min_h(px(38.))
+            .min_h(rems(2.5))
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(theme::LINE))
@@ -62,13 +62,13 @@ pub fn rank(rank: NodeId, name: &str, entries: Vec<Entry>, on_move: Option<Move>
                 row.cursor_grab().child(
                     Icon::empty()
                         .path("icons/grip-vertical.svg")
-                        .size(px(14.))
+                        .size(rems(0.95))
                         .text_color(rgb(theme::EDGE)),
                 )
             })
             .child(
                 div()
-                    .w(px(18.))
+                    .w(rems(1.2))
                     .flex_none()
                     .text_color(rgb(theme::MUTED))
                     .child(format!("{}", place + 1)),
@@ -81,8 +81,8 @@ pub fn rank(rank: NodeId, name: &str, entries: Vec<Entry>, on_move: Option<Move>
             let on_move = on_move.clone();
             Button::new(SharedString::from(format!("{name}:{value}:{way}")))
                 .ghost()
-                .size(px(28.))
-                .icon(Icon::new(icon).size(px(14.)))
+                .size(rems(1.9))
+                .icon(Icon::new(icon).size(rems(0.95)))
                 .accessibility_label(match way {
                     "up" => format!("{label} 위로"),
                     _ => format!("{label} 아래로"),

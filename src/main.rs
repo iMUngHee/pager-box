@@ -14,11 +14,13 @@ mod input_view;
 mod mail;
 mod media;
 mod message_view;
+mod month;
 mod notify;
 mod outbox;
 mod pager;
 mod parts;
 mod past;
+mod popup;
 mod rank;
 mod record;
 mod reveal;
@@ -32,13 +34,14 @@ mod triage;
 mod values;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::*;
 use inbox::{Files, Inbox};
 use mail::MailWindow;
 use pager::{Origin, Pager};
+use theme::Resize;
 use tray::{Tray, TrayCommand};
 use triage::Kind;
 
@@ -63,7 +66,10 @@ struct Shell {
 
 impl Global for Shell {}
 
-actions!(pager_box, [Hide, Quit]);
+/// Below the home of the person.
+const FOLDER: &str = "Library/Application Support/pager-box";
+
+actions!(pager_box, [Hide, Quit, Larger, Smaller, UsualSize]);
 
 fn main() {
     let app = gpui_kit::application()
@@ -90,6 +96,7 @@ fn start(cx: &mut App) -> Result<()> {
 
     let (tray, commands) = Tray::new().context("cannot create the menu bar item")?;
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    follow_text_size(&home, cx);
     let pager = Pager::from_env();
     let files = files_of(&home, &pager);
     let inbox = cx.new(|cx| Inbox::new(pager, home, files, cx));
@@ -209,20 +216,46 @@ fn set_menu(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-=", Larger, None),
+        KeyBinding::new("cmd-+", Larger, None),
+        KeyBinding::new("cmd--", Smaller, None),
+        KeyBinding::new("cmd-0", UsualSize, None),
     ]);
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &Quit, cx| quit(cx));
-    cx.set_menus([Menu::new("pager-box").items([
-        MenuItem::action("창 닫기", mail::CloseWindow),
-        MenuItem::action("pager-box 가리기", Hide),
-        MenuItem::separator(),
-        MenuItem::action("pager-box 종료", Quit),
-    ])]);
+    cx.set_menus([
+        Menu::new("pager-box").items([
+            MenuItem::action("창 닫기", mail::CloseWindow),
+            MenuItem::action("pager-box 가리기", Hide),
+            MenuItem::separator(),
+            MenuItem::action("pager-box 종료", Quit),
+        ]),
+        Menu::new("보기").items([
+            MenuItem::action("글자 크게", Larger),
+            MenuItem::action("글자 작게", Smaller),
+            MenuItem::action("기본 글자 크기", UsualSize),
+        ]),
+    ]);
+}
+
+/// Restores the size of the text and lets the person change it.
+fn follow_text_size(home: &Path, cx: &mut App) {
+    let file = home.join(FOLDER).join("text-size");
+    theme::restore_text_size(&file, cx);
+    let resize = move |by: Resize, cx: &mut App| {
+        if let Err(error) = theme::resize_text(by, &file, cx) {
+            eprintln!("pager-box: {error:#}");
+        }
+    };
+    let (larger, smaller, usual) = (resize.clone(), resize.clone(), resize);
+    cx.on_action(move |_: &Larger, cx| larger(Resize::Larger, cx));
+    cx.on_action(move |_: &Smaller, cx| smaller(Resize::Smaller, cx));
+    cx.on_action(move |_: &UsualSize, cx| usual(Resize::Usual, cx));
 }
 
 /// Each inbox has its own files, so a test inbox never sends another's answers.
-fn files_of(home: &std::path::Path, pager: &Pager) -> Files {
-    let folder = home.join("Library/Application Support/pager-box");
+fn files_of(home: &Path, pager: &Pager) -> Files {
+    let folder = home.join(FOLDER);
     let session = pager.session();
     Files {
         outbox: folder.join(format!("outbox-{session}.json")),

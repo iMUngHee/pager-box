@@ -6,7 +6,7 @@
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::calendar::{Calendar, CalendarEvent, CalendarState, Date, Matcher};
+use gpui_kit::component::calendar::{CalendarEvent, CalendarState, Date, Matcher};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::time_field::{TimeField, TimeFieldEvent, TimeFieldState, TimePrecision};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -14,6 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::civil::{self, DateTime};
 
+use crate::month::month;
+use crate::popup::Room;
 use crate::theme;
 use crate::values::{Asks, MORNING};
 
@@ -28,6 +30,7 @@ pub struct DayState {
     /// The first and the last day that can be chosen.
     limits: Limits,
     is_open: bool,
+    room: Room,
     field: FocusHandle,
     days: FocusHandle,
     calendar: Entity<CalendarState>,
@@ -73,6 +76,7 @@ impl DayState {
             held: None,
             limits,
             is_open: false,
+            room: Room::default(),
             field: cx.focus_handle(),
             days: cx.focus_handle().tab_stop(true),
             calendar,
@@ -200,12 +204,14 @@ impl RenderOnce for DayInput {
         let days = state.days.clone();
         let is_open = state.is_open;
         let own = state.field.clone();
+        let room = state.room.clone();
+        let inside = room.clone();
         let field = Button::new(("day", id))
             .outline()
             .track_focus(&state.field)
             .accessibility_label(said)
             .bg(rgb(theme::FIELD))
-            .w(px(260.))
+            .w_full()
             .child(
                 div()
                     .w_full()
@@ -227,23 +233,22 @@ impl RenderOnce for DayInput {
         let (state, turned) = (self.state.clone(), self.state.clone());
         // A closed popup gives the focus back to what had it, which a click on
         // the field does not change by itself.
-        div()
-            .flex()
+        let popover = Popover::new(("day-popup", id))
+            .open(is_open)
+            .on_open_change(move |is_open, _, cx| {
+                turned.update(cx, |state, cx| state.set_open(*is_open, cx));
+            })
+            .track_focus(&days)
+            .trigger(field)
+            .trigger_style(StyleRefinement::default().w_full())
+            .content(move |_, _, cx| inside.inside(popup(&state, cx)));
+        room.around(div().w(rems(17.3)).max_w_full())
             .capture_any_mouse_down(move |_, window, cx| window.focus(&own, cx))
-            .child(
-                Popover::new(("day-popup", id))
-                    .open(is_open)
-                    .on_open_change(move |is_open, _, cx| {
-                        turned.update(cx, |state, cx| state.set_open(*is_open, cx));
-                    })
-                    .track_focus(&days)
-                    .trigger(field)
-                    .content(move |_, _, cx| popup(&state, cx)),
-            )
+            .child(room.place(popover, window))
     }
 }
 
-fn popup(state: &Entity<DayState>, cx: &App) -> impl IntoElement + use<> {
+fn popup(state: &Entity<DayState>, cx: &App) -> Div {
     let DayState {
         asks,
         held,
@@ -284,13 +289,7 @@ fn popup(state: &Entity<DayState>, cx: &App) -> impl IntoElement + use<> {
                         cx.stop_propagation();
                     }
                 })
-                .child(
-                    Calendar::new(calendar)
-                        .border_0()
-                        .rounded_none()
-                        .p_1()
-                        .w(px(234.)),
-                ),
+                .child(month(calendar)),
         )
         .when(asks_time || held.is_some(), |popup| {
             popup.child(

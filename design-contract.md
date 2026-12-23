@@ -219,9 +219,10 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 | Avatars | `#3f6fc4` `#a85526` `#2c7a5d` `#7257bd` `#a94668` `#5b6570` | derived: white reads at 4.5:1 |
 | Good / warning / bad text | `#5fc992` / `#e5b567` / `#f28b82` | derived for contrast on the panel |
 | Type | system font with Apple SD Gothic Neo; code in the system monospace | departure: sets Korean well |
-| Sizes | 21 title, 14 message text, 13 controls and rows, 12 secondary | derived from the capture |
+| Sizes | 23 title, 16 message text, 15 controls and rows, 13 secondary, at the usual size | departure: the owner found the captured sizes too small for Korean |
+| Zoom | ⌘+ and ⌘- in seven steps (13 to 27, usual 17), ⌘0 for the usual one; kept over a restart | owner; everything but the list width follows |
 | Radius | 6 controls, 8 blocks and rows, 10 panel, 12 window | derived from the capture |
-| Spacing | 18 between parts, 34 panel side padding, 720 widest content | derived |
+| Spacing | 18 between parts, 34 panel side padding, 46 rem widest content | derived |
 | Heights | 36 answer bar controls, 32 control, 26 small control, 46 panel header, 52 row | derived |
 | Icons | Lucide outline, 16, stroke 1.75 | departure: shipped with gpui-kit |
 | App icon, menu bar icon | an inbox tray with stacked mail; `assets/icon/*.svg`, drawn by `scripts/icons.sh` | own |
@@ -308,6 +309,8 @@ week, then the date.
   `#rrggbb` cannot say, and does not mark the colour that has the keyboard.
 - 2026-12-23: ⌘Enter in a dialog closes it instead of sending, because the dialog hides the text
   that would go and sending has no undo.
+- 2026-12-24: text is larger than in the reference and can be resized, because the owner found it
+  too small. Popups open below, above or beside their field, whichever leaves it in view.
 - Open: signed approval waits for pager 0.10.
 
 Decided for you

@@ -13,6 +13,7 @@ use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::popup::Room;
 use crate::theme;
 
 /// The person chose this `#rrggbb`, or cleared the field.
@@ -40,6 +41,7 @@ pub struct ColorState {
     held: Option<String>,
     offered: Vec<String>,
     is_open: bool,
+    room: Room,
     field: FocusHandle,
     first: FocusHandle,
     panel: FocusHandle,
@@ -103,6 +105,7 @@ impl ColorState {
             held: None,
             offered,
             is_open: false,
+            room: Room::default(),
             field: cx.focus_handle(),
             first: cx.focus_handle(),
             panel: cx.focus_handle(),
@@ -233,6 +236,8 @@ impl RenderOnce for ColorInput {
         let id = self.state.entity_id();
         let is_open = state.is_open;
         let own = state.field.clone();
+        let room = state.room.clone();
+        let inside = room.clone();
         let said = match &state.held {
             Some(held) => format!("{}: {held}", self.label),
             None => self.label.to_string(),
@@ -251,7 +256,7 @@ impl RenderOnce for ColorInput {
             .track_focus(&state.field)
             .accessibility_label(said)
             .bg(rgb(theme::FIELD))
-            .w(px(220.))
+            .w_full()
             .child(
                 div()
                     .w_full()
@@ -269,27 +274,26 @@ impl RenderOnce for ColorInput {
         let (state, turned) = (self.state.clone(), self.state.clone());
         // A closed popup gives the focus back to what had it, which a click on
         // the field does not change by itself.
-        div()
-            .flex()
+        let popover = Popover::new(("color-popup", id))
+            .open(is_open)
+            .on_open_change(move |is_open, window, cx| {
+                turned.update(cx, |state, cx| {
+                    state.is_open = *is_open;
+                    // A code left half typed is not what the field holds.
+                    state.set_held(state.held.clone(), window, cx);
+                });
+            })
+            .track_focus(&first)
+            .trigger(field)
+            .trigger_style(StyleRefinement::default().w_full())
+            .content(move |_, _, cx| inside.inside(popup(&state, cx)));
+        room.around(div().w(rems(14.7)).max_w_full())
             .capture_any_mouse_down(move |_, window, cx| window.focus(&own, cx))
-            .child(
-                Popover::new(("color-popup", id))
-                    .open(is_open)
-                    .on_open_change(move |is_open, window, cx| {
-                        turned.update(cx, |state, cx| {
-                            state.is_open = *is_open;
-                            // A code left half typed is not what the field holds.
-                            state.set_held(state.held.clone(), window, cx);
-                        });
-                    })
-                    .track_focus(&first)
-                    .trigger(field)
-                    .content(move |_, _, cx| popup(&state, cx)),
-            )
+            .child(room.place(popover, window))
     }
 }
 
-fn popup(state: &Entity<ColorState>, cx: &App) -> impl IntoElement + use<> {
+fn popup(state: &Entity<ColorState>, cx: &App) -> Div {
     let entity = state;
     let state = entity.read(cx);
     let offered = state.offered.iter().enumerate().map(|(place, code)| {
@@ -356,7 +360,7 @@ fn popup(state: &Entity<ColorState>, cx: &App) -> impl IntoElement + use<> {
             .gap_2()
             .child(
                 div()
-                    .w(px(34.))
+                    .w(rems(2.3))
                     .flex_none()
                     .text_size(theme::SMALL)
                     .text_color(rgb(theme::MUTED))
@@ -384,7 +388,7 @@ fn popup(state: &Entity<ColorState>, cx: &App) -> impl IntoElement + use<> {
     let done = entity.clone();
     div()
         .track_focus(&state.panel)
-        .w(px(232.))
+        .w(rems(15.5))
         .flex()
         .flex_col()
         .gap_3()

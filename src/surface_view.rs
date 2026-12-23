@@ -27,7 +27,7 @@ use crate::surface::{self, Choice, Surface};
 use crate::values;
 use crate::{icon, media, theme};
 
-const CHIP: Pixels = px(28.);
+const CHIP: Rems = rems(1.9);
 const PICTURE_HEIGHT: Pixels = px(260.);
 /// Bounds the memory one message's pictures take.
 const MAX_PICTURES: usize = 8;
@@ -442,7 +442,7 @@ impl SurfaceView {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(520.))
+            .max_w(rems(35.))
             .max_h_full()
             .rounded(px(12.))
             .border_1()
@@ -703,7 +703,7 @@ impl SurfaceView {
                     } else {
                         "icons/star.svg"
                     };
-                    let icon = Icon::empty().path(path).size(px(20.));
+                    let icon = Icon::empty().path(path).size(rems(1.35));
                     // The star that is held gives the rating back.
                     let given = (star as f64 != held).then_some(star);
                     Button::new(name(&format!("star-{star}")))
@@ -919,7 +919,11 @@ impl SurfaceView {
                 this.turn(id);
                 cx.notify();
             }))
-            .child(Icon::new(sign).size(px(14.)).text_color(rgb(theme::MUTED)))
+            .child(
+                Icon::new(sign)
+                    .size(rems(0.95))
+                    .text_color(rgb(theme::MUTED)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1147,7 +1151,7 @@ fn alert(node: &Node, id: SharedString) -> Div {
             div()
                 .flex_none()
                 .pt(px(2.))
-                .child(Icon::new(sign).size(px(16.)).text_color(tint)),
+                .child(Icon::new(sign).size(rems(1.05)).text_color(tint)),
         )
         .child(
             div()
@@ -1186,7 +1190,7 @@ fn played(node: &Node, sign: &str, name: &str) -> Div {
         .child(
             Icon::empty()
                 .path(format!("icons/{sign}.svg"))
-                .size(px(18.))
+                .size(rems(1.15))
                 .text_color(rgb(theme::MUTED)),
         )
         .child(

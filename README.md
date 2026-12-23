@@ -24,6 +24,8 @@ scripts/bundle.sh
 open dist/pager-box.app
 ```
 
+`⌘+` and `⌘-` change the size of the text, and `⌘0` puts it back.
+
 macOS shows notifications only for the bundled app, not for `cargo run`.
 
 The app registers the pager name `me` for itself. Try it from a terminal:

@@ -18,7 +18,7 @@ use crate::triage::{Kind, Mail, age};
 pub const TITLE_BAR: Pixels = px(46.);
 /// The widest a message gets. What is around it shares it, so all begin at the
 /// same line.
-pub const COLUMN: Pixels = px(720.);
+pub const COLUMN: Rems = rems(46.);
 
 /// One line of a list.
 pub struct Line {

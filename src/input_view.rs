@@ -190,7 +190,7 @@ impl Field {
                     .child(unit.clone())
                     .into_any_element();
                 div()
-                    .w(px(220.))
+                    .w(rems(14.7))
                     .child(
                         NumberInput::new(state)
                             .accessibility_label(label)
@@ -213,7 +213,7 @@ impl Field {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .h(px(28.))
+                    .h(rems(1.9))
                     .child(end(track.min))
                     .child(
                         div()
@@ -236,7 +236,7 @@ impl Field {
                 let menu = Combobox::new(state)
                     .placeholder("고르기")
                     .search_placeholder("찾기")
-                    .menu_max_h(px(300.))
+                    .menu_max_h(rems(14.))
                     .highlight_matches(true)
                     .bg(rgb(theme::FIELD))
                     .empty(|_, _| {
@@ -277,7 +277,7 @@ pub fn locked(node: &Node) -> AnyElement {
         .flex()
         .child(
             div()
-                .min_w(px(120.))
+                .min_w(rems(8.))
                 .flex()
                 .items_center()
                 .gap_2()
