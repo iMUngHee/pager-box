@@ -36,8 +36,8 @@ Test code may use every layer.
 
 ## An answer, from start to end
 
-1. `app::inbox::Inbox` asks `store::pager::Pager` for unread mail every 3 seconds, away from
-   the main thread, and makes a `domain::triage::Mail` of each new message.
+1. `app::inbox::Inbox` asks `store::pager::Pager` for unread mail, away from the main thread,
+   as soon as `pager wait` says that some came. It makes a `domain::triage::Mail` of each new message.
 2. `Mail::new` splits the body and reads its `a2ui` block into a `domain::surface::Surface`.
    When it cannot be read, the mail keeps the reason and shows it with the text.
 3. `ui::form::surface_view` draws the surface. What the person enters goes into the surface.
@@ -60,7 +60,7 @@ machine, refuses paths in relayed mail and network addresses, and limits bytes, 
 sides.
 
 **pager.** `store::pager` is the only caller. It passes arguments without a shell, puts `--`
-before text from others, and stops pager after 30 seconds. An answer whose fate is unknown is
+before text from others, and stops a pager that does not end. An answer whose fate is unknown is
 asked about again rather than taken for lost.
 
 **The person's files.** `store` keeps the outbox and the record readable by the person's
@@ -71,7 +71,7 @@ send mail as the person.
 
 | Resource | Taken by | Given back |
 | --- | --- | --- |
-| pager process | `store::pager` | Waited for, or killed after 30 seconds |
+| pager process | `store::pager` | Waited for, or killed after 30 seconds, 90 for `pager wait` |
 | Menu bar item | `shell::tray::Tray` | When `Shell` in `main.rs` drops it at the end |
 | Window | `show_window` in `main.rs` | When closed; the inbox stays |
 | Pictures | `ui::form::surface_view` | With the open mail |
@@ -95,8 +95,11 @@ a task. `Inbox::read_past` is an example.
 
 - **pager is run, not linked, and its database is not opened.** pager and the app change at
   different times, and `--json` output is the contract between them.
-- **Mail is asked for every 3 seconds.** pager has no way to tell a program about new mail, and
-  a question can wait that long.
+- **pager says when mail comes.** One `pager wait` runs at a time. Its input is a pipe that the
+  app holds, so it ends with the app. A pager older than 0.12 cannot wait, and mail is asked for
+  every 3 seconds instead.
+- **Mail taken back is unread in pager too.** A pager older than 0.11 cannot do that. The record
+  then says what is in the inbox, and all mail is listed to find it.
 - **The window never waits for pager.** Everything that runs it goes to the background.
 - **The open mail and the inbox are separate.** The window can close and open again without
   losing words that were not sent.

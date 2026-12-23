@@ -14,6 +14,10 @@ use crate::domain::message::{INBOX_NAME, Message, Reply};
 /// pager waits up to 20 s for a busy database and 5 s to wake the recipient.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 
+/// How long one wait for new mail lasts. Each listing after it also shows what
+/// is not new mail, such as mail that was read elsewhere.
+const WAIT: Duration = Duration::from_secs(60);
+
 /// What `pager send` exits with when `--expect-session` no longer holds the
 /// name.
 const HOLDER_CHANGED: i32 = 4;
@@ -37,6 +41,16 @@ pub struct Pager {
     program: PathBuf,
     session: String,
     time_limit: Duration,
+}
+
+/// What ended a wait for new mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    NewMail,
+    /// Nothing came for a minute.
+    Nothing,
+    /// This pager cannot wait, or it stopped early.
+    Unable,
 }
 
 struct Finished {
@@ -108,13 +122,52 @@ impl Pager {
         Ok(())
     }
 
+    /// Makes messages unread again. pager 0.11 and later can.
+    pub fn mark_unread(&self, ids: &[i64]) -> Result<()> {
+        let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        let mut args = vec!["read", "--undo"];
+        args.extend(ids.iter().map(String::as_str));
+        args.extend(["--session", &self.session]);
+        self.run(&args)?;
+        Ok(())
+    }
+
+    /// Blocks until unread mail with an id above `after` is there. pager 0.12
+    /// and later can.
+    pub fn wait_for_mail(&self, after: i64) -> Waited {
+        let (after, seconds) = (after.to_string(), format!("{}s", WAIT.as_secs()));
+        let args = [
+            "wait",
+            "--after",
+            &after,
+            "--timeout",
+            &seconds,
+            "--session",
+            &self.session,
+        ];
+        // pager stops when its input closes, so it never outlives the app.
+        let finished = self.finish(&args, Stdio::piped(), WAIT + self.time_limit);
+        match finished {
+            Ok(Some(finished)) if finished.status.success() => match &*finished.stdout {
+                b"ready\n" => Waited::NewMail,
+                b"timeout\n" => Waited::Nothing,
+                _ => Waited::Unable,
+            },
+            _ => Waited::Unable,
+        }
+    }
+
     pub fn send(&self, reply: &Reply) -> Sent {
         #[derive(Deserialize)]
         struct Stored {
             notes: Vec<String>,
         }
 
-        let finished = match self.finish(&send_args(&self.session, reply)) {
+        let finished = match self.finish(
+            &send_args(&self.session, reply),
+            Stdio::null(),
+            self.time_limit,
+        ) {
             Ok(Some(finished)) => finished,
             Ok(None) => return Sent::Unknown(self.timed_out()),
             Err(error) => return Sent::Refused(format!("{error:#}")),
@@ -135,7 +188,7 @@ impl Pager {
 
     fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
         let finished = self
-            .finish(args)?
+            .finish(args, Stdio::null(), self.time_limit)?
             .ok_or_else(|| anyhow!(self.timed_out()))?;
         if !finished.status.success() {
             bail!(reason(&finished.stderr));
@@ -150,12 +203,12 @@ impl Pager {
         )
     }
 
-    /// Runs pager to its end, or stops it at the time limit and returns `None`.
-    fn finish(&self, args: &[&str]) -> Result<Option<Finished>> {
-        let deadline = Instant::now() + self.time_limit;
+    /// Runs pager to its end, or stops it at `limit` and returns `None`.
+    fn finish(&self, args: &[&str], input: Stdio, limit: Duration) -> Result<Option<Finished>> {
+        let deadline = Instant::now() + limit;
         let mut child = Command::new(&self.program)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -340,6 +393,8 @@ pub mod tests {
         assert_eq!(asked, "ls --json --session s");
         let asked = pager.mark_read(&[3, 5]).unwrap_err().to_string();
         assert_eq!(asked, "read 3 5 --session s");
+        let asked = pager.mark_unread(&[3, 5]).unwrap_err().to_string();
+        assert_eq!(asked, "read --undo 3 5 --session s");
     }
 
     #[test]
@@ -420,6 +475,32 @@ printf '"}]'"#,
             assert!(pager.list().is_err(), "{script}");
             assert!(start.elapsed() < Duration::from_secs(5), "{script}");
         }
+    }
+
+    #[test]
+    fn a_wait_ends_with_one_of_two_words() {
+        for (script, waited) in [
+            ("echo ready", Waited::NewMail),
+            ("echo timeout", Waited::Nothing),
+            // Its input closed, or it is too old to know the command.
+            ("exit 0", Waited::Unable),
+            ("echo ready; exit 1", Waited::Unable),
+        ] {
+            let (_dir, pager) = fake(script);
+            assert_eq!(pager.wait_for_mail(7), waited, "{script}");
+        }
+        // The input stays open for as long as pager waits.
+        let (dir, pager) = fake(
+            r#"echo "$*" > "$(dirname "$0")/asked"
+exec 3<&0
+(cat <&3; touch "$(dirname "$0")/closed") >/dev/null 2>&1 &
+sleep 0.3; [ -e "$(dirname "$0")/closed" ] || echo ready"#,
+        );
+        assert_eq!(pager.wait_for_mail(7), Waited::NewMail);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("asked")).unwrap(),
+            "wait --after 7 --timeout 60s --session s\n"
+        );
     }
 
     #[test]

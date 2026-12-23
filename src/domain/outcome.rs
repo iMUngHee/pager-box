@@ -24,7 +24,7 @@ pub enum Outcome {
     },
     /// Closed without an answer.
     Acknowledged,
-    /// Back in the inbox, although pager lists it as read.
+    /// Back in the inbox. A pager older than 0.11 lists it as read all the same.
     TakenBack,
 }
 

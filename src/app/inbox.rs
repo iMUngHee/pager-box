@@ -15,10 +15,15 @@ use crate::domain::past::{self, Past};
 use crate::domain::surface::{self, Choice};
 use crate::domain::triage::{Kind, Mail};
 use crate::store::outbox::{Outbox, Outgoing};
-use crate::store::pager::{Pager, Sent};
+use crate::store::pager::{Pager, Sent, Waited};
 use crate::store::record::Record;
 
+/// How often mail is asked for while pager cannot tell when some comes, and how
+/// often an unfinished answer is tried again.
 const POLL_EVERY: Duration = Duration::from_secs(3);
+/// How long an ability that pager lacks is not asked for again. A newer pager
+/// may be installed while the app runs.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
 /// `pager who` leaves out a session not seen for 12 hours.
 const REGISTER_EVERY: Duration = Duration::from_secs(60 * 60);
 /// More questions than this at once are announced together.
@@ -87,10 +92,20 @@ pub struct Inbox {
     /// What was lost before the app started.
     damaged: Option<SharedString>,
     registered_at: Option<Instant>,
+    /// The highest id that pager listed, above which mail is new.
+    newest: i64,
+    /// When mail was taken back, and since when it is unread in pager too. A
+    /// listing that began before either does not know.
+    reopened: HashMap<Origin, Instant>,
+    undone: HashMap<Origin, Instant>,
+    /// When this pager could not wait, or not make mail unread.
+    unable_to_wait: Option<Instant>,
+    unable_to_undo: Option<Instant>,
     /// The result of the last action.
     status: SharedString,
     answered: usize,
     _polling: Task<()>,
+    _retrying: Task<()>,
 }
 
 impl Inbox {
@@ -105,9 +120,40 @@ impl Inbox {
         });
         let words = written.collect();
         let polling = cx.spawn(async move |this, cx| {
+            // What pager called new, and the listing after it did not hold.
+            let mut missed = None;
             // Waits for each listing, so a pager that hangs is not started again.
             while let Ok(refreshed) = this.update(cx, |this, cx| this.refresh(cx)) {
                 refreshed.await;
+                let after = this.read_with(cx, |this, _| this.can_wait().then_some(this.newest));
+                let waited = match after {
+                    Ok(Some(after)) if missed != Some(after) => {
+                        let waited = this.read_with(cx, |this, cx| {
+                            let pager = this.pager.clone();
+                            cx.background_executor()
+                                .spawn(async move { pager.wait_for_mail(after) })
+                        });
+                        let Ok(waited) = waited else { break };
+                        let waited = waited.await;
+                        missed = (waited == Waited::NewMail).then_some(after);
+                        waited
+                    }
+                    Ok(_) => {
+                        missed = None;
+                        cx.background_executor().timer(POLL_EVERY).await;
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if waited == Waited::Unable {
+                    // Fails only when the app is shutting down.
+                    let _ = this.update(cx, |this, _| this.unable_to_wait = Some(Instant::now()));
+                    cx.background_executor().timer(POLL_EVERY).await;
+                }
+            }
+        });
+        let retrying = cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.retry(cx)).is_ok() {
                 cx.background_executor().timer(POLL_EVERY).await;
             }
         });
@@ -130,9 +176,15 @@ impl Inbox {
             record_problem: None,
             damaged: (!damaged.is_empty()).then(|| damaged.join(" ").into()),
             registered_at: None,
+            newest: 0,
+            reopened: HashMap::new(),
+            undone: HashMap::new(),
+            unable_to_wait: None,
+            unable_to_undo: None,
             status: "".into(),
             answered: 0,
             _polling: polling,
+            _retrying: retrying,
         }
     }
 
@@ -406,13 +458,65 @@ impl Inbox {
         if self.mail(&origin).is_none() {
             self.note(std::slice::from_ref(&origin), &Outcome::TakenBack);
             self.finished.remove(&origin);
-            self.seen.insert(origin);
+            self.undone.remove(&origin);
+            self.reopened.insert(origin.clone(), Instant::now());
+            self.seen.insert(origin.clone());
+            let id = message.id;
             self.mails.push(Mail::new(message));
             self.sort();
             self.status = "받은 메일로 되돌렸습니다".into();
+            self.undo(vec![(id, origin)], cx);
             cx.notify();
         }
         true
+    }
+
+    /// Makes mail that was taken back unread in pager. Until pager can, all mail
+    /// is listed to find it.
+    fn undo(&mut self, mails: Vec<(i64, Origin)>, cx: &mut Context<Self>) {
+        if mails.is_empty() || is_recent(self.unable_to_undo) {
+            return;
+        }
+        let (ids, origins): (Vec<i64>, Vec<Origin>) = mails.into_iter().unzip();
+        // An answer meanwhile would be marked as read first, and then undone.
+        self.running.extend(origins.iter().cloned());
+        let pager = self.pager.clone();
+        let undone = cx
+            .background_executor()
+            .spawn(async move { pager.mark_unread(&ids) });
+        cx.spawn(async move |this, cx| {
+            let undone = undone.await;
+            // Fails only when the app is shutting down.
+            let _ = this.update(cx, |this, cx| {
+                for origin in &origins {
+                    this.running.remove(origin);
+                }
+                match undone {
+                    Ok(()) => {
+                        let now = Instant::now();
+                        this.undone
+                            .extend(origins.into_iter().map(|origin| (origin, now)));
+                    }
+                    Err(_) => this.unable_to_undo = Some(Instant::now()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Whether pager lists some mail as read that is in the inbox here.
+    fn needs_everything(&self) -> bool {
+        self.record
+            .taken_back()
+            .any(|origin| !self.undone.contains_key(origin))
+    }
+
+    fn can_wait(&self) -> bool {
+        self.list_problem.is_none()
+            && self.register_problem.is_none()
+            && !self.needs_everything()
+            && !is_recent(self.unable_to_wait)
     }
 
     fn sort(&mut self) {
@@ -433,14 +537,18 @@ impl Inbox {
             failed.map(|error| format!("지난 메일의 기록을 남기지 못했습니다: {error:#}").into());
     }
 
-    /// Reads the inbox, and carries on with the answers that are not finished.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) -> Task<()> {
+    /// Carries on with the answers that are not finished.
+    fn retry(&mut self, cx: &mut Context<Self>) {
         let unfinished: Vec<Outgoing> = self.outbox.outgoing().to_vec();
         for outgoing in unfinished {
             if !self.running.contains(&outgoing.origin) {
                 self.deliver(outgoing, false, cx);
             }
         }
+    }
+
+    /// Reads the inbox.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let due = self
             .registered_at
             .is_none_or(|at| at.elapsed() >= REGISTER_EVERY);
@@ -448,8 +556,8 @@ impl Inbox {
             self.record_problem = Some(format!("{error:#}").into());
         }
         let (pager, root) = (self.pager.clone(), self.root.clone());
-        // pager lists mail that was taken back as read.
-        let everything = self.record.has_taken_back();
+        let everything = self.needs_everything();
+        let began = Instant::now();
         let listed = cx.background_executor().spawn(async move {
             let registered = due.then(|| pager.register(&root));
             let listed = if everything {
@@ -477,7 +585,7 @@ impl Inbox {
                 match listed {
                     Ok(messages) => {
                         this.list_problem = None;
-                        this.receive(messages, everything, cx);
+                        this.receive(messages, everything, began, cx);
                     }
                     Err(error) => {
                         let problem = format!("메일을 읽지 못했습니다: {error:#}");
@@ -490,8 +598,37 @@ impl Inbox {
     }
 
     /// Takes a listing, oldest first. It is of the unread mail unless it holds
-    /// `everything`.
-    fn receive(&mut self, messages: Vec<Message>, everything: bool, cx: &mut Context<Self>) {
+    /// `everything`, and it `began` before pager was asked.
+    fn receive(
+        &mut self,
+        messages: Vec<Message>,
+        everything: bool,
+        began: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = messages.iter().map(|message| message.id);
+        self.newest = ids.max().unwrap_or(0).max(self.newest);
+        if everything {
+            let is_read = |message: &&Message| {
+                message.read
+                    && self.record.is_taken_back(&message.origin)
+                    && !self.running.contains(&message.origin)
+            };
+            let read: Vec<(i64, Origin)> = messages
+                .iter()
+                .filter(is_read)
+                .map(|message| (message.id, message.origin.clone()))
+                .collect();
+            // The rest is unread, or gone from pager.
+            let waiting = self.record.taken_back().filter(|origin| {
+                !self.running.contains(origin)
+                    && self.reopened.get(origin).is_none_or(|at| *at < began)
+                    && read.iter().all(|(_, other)| other != *origin)
+            });
+            let waiting = waiting.map(|origin| (origin.clone(), began));
+            self.undone.extend(waiting.collect::<Vec<_>>());
+            self.undo(read, cx);
+        }
         let mut known: HashMap<Origin, Mail> = self
             .mails
             .drain(..)
@@ -531,10 +668,17 @@ impl Inbox {
         }
         for (origin, mail) in known {
             // The listing began before the mail was taken back.
-            if !everything && self.record.is_taken_back(&origin) {
+            let is_unread = self.undone.get(&origin).is_some_and(|at| *at <= began);
+            let is_taken_back = self.record.is_taken_back(&origin);
+            if !everything && is_taken_back && !is_unread {
                 self.mails.push(mail);
                 self.sort();
             } else {
+                if !everything && is_taken_back {
+                    // It was read elsewhere. Without this a restart would take
+                    // it back again.
+                    self.note(std::slice::from_ref(&origin), &Outcome::Acknowledged);
+                }
                 self.forget(&origin);
             }
         }
@@ -578,7 +722,7 @@ impl Inbox {
             let _ = this.update(cx, |this, cx| {
                 this.running.remove(&origin);
                 let done = marked.and_then(|()| this.outbox.remove(&origin));
-                // The next poll tries again. The person is done with the mail
+                // The next retry marks it. The person is done with the mail
                 // either way.
                 this.outbox_problem = done.err().map(|error| {
                     format!("답은 보냈지만 읽음으로 표시하지 못했습니다: {error:#}").into()
@@ -647,6 +791,8 @@ impl Inbox {
                 return false;
             }
             Sent::HolderChanged => {
+                // Finds out where an answer goes now.
+                self.refresh(cx).detach();
                 "보내지 않았습니다: 이 이름을 이제 다른 세션이 쓰고 있습니다".into()
             }
             Sent::Refused(reason) => format!("보내지 못했습니다: {reason}"),
@@ -683,6 +829,10 @@ impl Inbox {
         self.problems.remove(origin);
         self.seen.remove(origin);
     }
+}
+
+fn is_recent(at: Option<Instant>) -> bool {
+    at.is_some_and(|at| at.elapsed() < ASK_AGAIN)
 }
 
 /// What to announce of the `new` questions, newest first. Those that waited
@@ -753,6 +903,7 @@ pub mod tests {
     const PAGER: &str = r#"
 dir=$(dirname "$0")
 case $1 in
+alias) [ -e "$dir/nameless" ] && { echo "pager: busy" >&2; exit 1; }; exit 0 ;;
 ls) echo "$*" >> "$dir/listed"
     [ -e "$dir/unlistable" ] && { echo "pager: database is locked (5)" >&2; exit 1; }
     sep=''; printf '['
@@ -765,8 +916,19 @@ ls) echo "$*" >> "$dir/listed"
       body="\"mail $id\""; [ -e "$dir/body-$id" ] && body=$(cat "$dir/body-$id")
       printf '%s{"id":%s,"origin_store":"o","origin_id":%s,"sender_label":"a","created_at":"2026-12-23T06:48:31.413Z","state":"%s","event_kind":"%s","reply_to":%s,"reply_session":"%s","src_peer":null,"body":%s}' "$sep" $id $id $state $kind "$to" $session "$body"
       sep=','
-    done; printf ']' ;;
-read) [ -e "$dir/unreadable" ] && { echo busy >&2; exit 1; }
+    done; printf ']'
+    [ -e "$dir/more" ] && { rm "$dir/more"; echo $(($(cat "$dir/count") + 1)) > "$dir/count"; }; exit 0 ;;
+wait) echo "$3" >> "$dir/waits"
+    [ -e "$dir/old" ] && exit 1
+    [ -e "$dir/quiet" ] && { rm "$dir/quiet"; echo timeout; exit 0; }
+    [ -e "$dir/wrong" ] && { echo ready; exit 0; }
+    [ $(cat "$dir/count") -gt $3 ] && echo ready; exit 0 ;;
+read) if [ "$2" = --undo ]; then
+      echo "$*" >> "$dir/undone"
+      [ -e "$dir/old" ] && { echo "pager: flag provided but not defined: -undo" >&2; exit 1; }
+      for id in "$@"; do [ "$id" = --session ] && break; rm -f -- "$dir/read-$id"; done; exit 0
+    fi
+    [ -e "$dir/unreadable" ] && { echo busy >&2; exit 1; }
     echo "$*" >> "$dir/reads"
     for id in "$@"; do [ "$id" = --session ] && break; touch "$dir/read-$id"; done ;;
 send) echo "$*" >> "$dir/sent"
@@ -1214,6 +1376,144 @@ esac"#;
     #[gpui_kit::test]
     fn a_finished_mail_can_be_answered_again(cx: &mut TestAppContext) {
         let fixture = Fixture::new(3);
+        let inbox = fixture.start(cx);
+        let message = inbox.read_with(cx, |inbox, _| inbox.mails()[1].message.clone());
+        assert!(reply(&inbox, 2, "네", cx));
+        inbox.update(cx, |inbox, cx| {
+            assert!(inbox.reopen(message, cx));
+            assert_eq!(inbox.progress(&origin(2)), Progress::Busy, "being undone");
+        });
+        assert_eq!(ids(&inbox, cx), [3, 2, 1], "at its old place");
+        cx.run_until_parked();
+        assert_eq!(fixture.lines("undone"), ["read --undo 2 --session s"]);
+        poll(cx);
+        assert_eq!(ids(&inbox, cx), [3, 2, 1]);
+        assert!(reply(&inbox, 2, "아니요", cx));
+        poll(cx);
+        assert_eq!(ids(&inbox, cx), [3, 1]);
+        let listed = fixture.lines("listed");
+        assert!(listed.iter().all(|asked| asked.contains("--waiting")));
+    }
+
+    #[gpui_kit::test]
+    fn mail_taken_back_before_an_update_is_undone_once(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        fixture.on("old");
+        let inbox = fixture.start(cx);
+        let message = inbox.read_with(cx, |inbox, _| inbox.mails()[1].message.clone());
+        assert!(reply(&inbox, 1, "네", cx));
+        inbox.update(cx, |inbox, cx| assert!(inbox.reopen(message, cx)));
+        cx.run_until_parked();
+        poll(cx);
+        assert_eq!(
+            fixture.lines("undone").len(),
+            1,
+            "not again within a minute"
+        );
+        drop(inbox);
+
+        fixture.off("old");
+        let inbox = fixture.start(cx);
+        poll(cx);
+        poll(cx);
+        assert_eq!(fixture.lines("undone").len(), 2);
+        assert_eq!(ids(&inbox, cx), [2, 1]);
+        assert!(fixture.lines("listed").pop().unwrap().contains("--waiting"));
+    }
+
+    #[gpui_kit::test]
+    fn mail_taken_back_and_then_read_elsewhere_leaves(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        let inbox = fixture.start(cx);
+        let message = inbox.read_with(cx, |inbox, _| inbox.mails()[1].message.clone());
+        assert!(reply(&inbox, 1, "네", cx));
+        inbox.update(cx, |inbox, cx| assert!(inbox.reopen(message, cx)));
+        cx.run_until_parked();
+        fixture.on("read-1");
+        poll(cx);
+        assert_eq!(ids(&inbox, cx), [2]);
+        let inbox = fixture.start(cx);
+        assert_eq!(ids(&inbox, cx), [2], "nor does a restart bring it back");
+    }
+
+    #[gpui_kit::test]
+    fn new_mail_is_there_without_waiting_for_the_next_poll(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        // The second comes right after the first listing.
+        fixture.on("more");
+        let inbox = fixture.start(cx);
+        assert_eq!(ids(&inbox, cx), [2, 1]);
+        assert_eq!(fixture.lines("waits"), ["1", "2"]);
+        // This wait ended early, so for a while mail is only polled.
+        fixture.count(3);
+        poll(cx);
+        assert_eq!(ids(&inbox, cx), [3, 2, 1]);
+        assert_eq!(fixture.lines("waits").len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_quiet_minute_is_followed_by_the_next_wait(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.on("quiet");
+        fixture.start(cx);
+        assert_eq!(fixture.lines("waits"), ["1", "1"]);
+        assert_eq!(fixture.lines("listed").len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn new_mail_that_is_not_listed_is_not_asked_for_without_end(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.on("wrong");
+        let _inbox = fixture.start(cx);
+        assert_eq!(fixture.lines("waits").len(), 1);
+        poll(cx);
+        assert_eq!(fixture.lines("waits").len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_name_that_is_not_registered_is_tried_again_soon(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.on("nameless");
+        let inbox = fixture.start(cx);
+        assert_eq!(fixture.lines("waits"), [""; 0]);
+        fixture.off("nameless");
+        poll(cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.trouble(), None));
+    }
+
+    #[gpui_kit::test]
+    fn a_listing_from_before_does_not_hide_mail_taken_back_twice(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = fixture.start(cx);
+        let message = inbox.read_with(cx, |inbox, _| inbox.mails()[0].message.clone());
+        reply(&inbox, 1, "네", cx);
+        inbox.update(cx, |inbox, cx| assert!(inbox.reopen(message.clone(), cx)));
+        cx.run_until_parked();
+        reply(&inbox, 1, "아니요", cx);
+        inbox.update(cx, |inbox, cx| {
+            let began = std::time::Instant::now();
+            assert!(inbox.reopen(message, cx));
+            inbox.receive(Vec::new(), false, began, cx);
+            assert_eq!(inbox.mails().len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mail_that_cannot_be_listed_is_not_waited_for(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.on("unlistable");
+        let inbox = fixture.start(cx);
+        assert_eq!(fixture.lines("waits"), [""; 0]);
+        fixture.off("unlistable");
+        poll(cx);
+        assert_eq!(ids(&inbox, cx), [1]);
+        assert_eq!(fixture.lines("waits"), ["1"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_pager_that_cannot_undo_lists_all_mail(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(3);
+        fixture.on("old");
         let inbox = fixture.start(cx);
         let message = inbox.read_with(cx, |inbox, _| inbox.mails()[1].message.clone());
         assert!(reply(&inbox, 2, "네", cx));

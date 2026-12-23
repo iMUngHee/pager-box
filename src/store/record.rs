@@ -83,8 +83,9 @@ impl Record {
         is_open(self.of(origin))
     }
 
-    pub fn has_taken_back(&self) -> bool {
-        self.entries.values().any(|entries| is_open(entries))
+    pub fn taken_back(&self) -> impl Iterator<Item = &Origin> {
+        let open = self.entries.iter().filter(|(_, entries)| is_open(entries));
+        open.map(|(origin, _)| origin)
     }
 
     /// Adds `entries` in one write. They count until the app ends even when
@@ -229,7 +230,7 @@ mod tests {
         let read = open(&path);
         assert_eq!(read.of(&sent.origin), [sent], "recorded once");
         assert_eq!(read.of(&done.origin), [done]);
-        assert!(!read.has_taken_back());
+        assert_eq!(read.taken_back().count(), 0);
     }
 
     #[test]
@@ -245,7 +246,7 @@ mod tests {
         ] {
             record.add([entry(1, 0, outcome)]).unwrap();
             assert_eq!(record.is_taken_back(&origin), is_open);
-            assert_eq!(open(&path).has_taken_back(), is_open);
+            assert_eq!(open(&path).taken_back().count(), usize::from(is_open));
         }
         assert_eq!(open(&path).of(&origin).len(), 3, "both answers are kept");
     }

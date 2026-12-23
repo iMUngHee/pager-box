@@ -16,7 +16,7 @@ Early work: it is built from source, without an installer. The interface is Kore
 
 ## Run
 
-Needs macOS 13 or later, Rust, the Xcode Command Line Tools, and pager 0.9 or later in
+Needs macOS 13 or later, Rust, the Xcode Command Line Tools, and pager 0.9 or later, better 0.12, in
 `~/.local/bin` or on `PATH`.
 
 ```sh
