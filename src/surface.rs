@@ -20,13 +20,42 @@ const FENCE: &str = "```a2ui";
 /// can expand to every node the runtime allows by default, 100 000.
 const MAX_NODES: usize = 2_000;
 
-/// What pressing a button sends.
+/// What a button answers.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Answer {
-    pub body: String,
-    /// The same for every press that means the same. The body is not: it holds
-    /// the time of the press.
-    pub meaning: String,
+pub struct Choice {
+    /// The answer for a person or an agent reading the mail.
+    pub text: String,
+    /// The A2UI message for a program.
+    message: Value,
+}
+
+impl Choice {
+    /// What the message for a program says, when the text does not say it
+    /// already. The sender writes both, and they can differ.
+    pub fn data(&self) -> Option<String> {
+        let data = described(&self.message["action"]);
+        (data != self.text).then_some(data)
+    }
+}
+
+/// The mail that answers with `choice`, with the person's own `words`, or with
+/// both. What a reader needs comes first: pager shows an agent only the
+/// beginning of a long message.
+pub fn answer(choice: Option<&Choice>, words: &str) -> String {
+    let block = choice.map(|choice| format!("{FENCE}\n{}\n```", choice.message));
+    let parts = [readable(choice, words), block.unwrap_or_default()];
+    join(parts.iter().map(String::as_str))
+}
+
+/// The part of [`answer`] that is written for a reader.
+pub fn readable(choice: Option<&Choice>, words: &str) -> String {
+    let text = choice.map(|choice| choice.text.as_str());
+    join([text.unwrap_or_default(), words.trim()])
+}
+
+fn join<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+    parts.join("\n\n")
 }
 
 /// Splits `body` into its text and the content of its first `a2ui` block.
@@ -58,6 +87,7 @@ pub fn split_body(body: &str) -> (String, Option<String>) {
 pub struct Surface {
     processor: MessageProcessor,
     id: String,
+    touched: bool,
 }
 
 impl Surface {
@@ -86,7 +116,11 @@ impl Surface {
         if processor.root(&id).is_none() {
             bail!("화면에 root가 없습니다");
         }
-        Ok(Self { processor, id })
+        Ok(Self {
+            processor,
+            id,
+            touched: false,
+        })
     }
 
     pub fn root(&self) -> Option<NodeId> {
@@ -115,14 +149,73 @@ impl Surface {
     /// Stores what the person entered in the property `value` of `node`.
     pub fn enter(&mut self, node: NodeId, value: Value) -> Result<()> {
         self.processor.write(&self.id, node, "value", value)?;
+        self.touched = true;
         Ok(())
     }
 
-    /// Presses the button `node`.
-    pub fn press(&mut self, node: NodeId) -> Result<Answer> {
+    /// Whether the person changed anything. Until then an answer holds what
+    /// the sender filled in.
+    pub fn is_touched(&self) -> bool {
+        self.touched
+    }
+
+    /// Whether the person can enter or choose something.
+    pub fn has_inputs(&self) -> bool {
+        let inputs = ["TextField", "ChoicePicker", "CheckBox"];
+        let nodes = self.nodes();
+        nodes
+            .iter()
+            .any(|node| kind(node).is_some_and(|kind| inputs.contains(&kind)))
+    }
+
+    /// Whether the message has a part this app does not draw.
+    pub fn has_undrawn(&self) -> bool {
+        self.nodes()
+            .iter()
+            .any(|node| kind(node).is_none_or(|kind| undrawn(kind).is_some()))
+    }
+
+    /// The buttons whose press is an answer. A button can also run a function,
+    /// such as opening a link.
+    pub fn answering_buttons(&self) -> Vec<NodeId> {
+        let answers = |node: &&Node| {
+            kind(node) == Some("Button")
+                && matches!(
+                    node.prop("action"),
+                    Some(Prop::Action(action)) if action.get("event").is_some()
+                )
+        };
+        let nodes = self.nodes();
+        nodes
+            .iter()
+            .filter(|node| answers(node))
+            .map(|node| node.id)
+            .collect()
+    }
+
+    /// The first text on the surface.
+    pub fn first_text(&self) -> Option<String> {
+        let nodes = self.nodes();
+        let mut texts = nodes
+            .iter()
+            .filter(|node| kind(node) == Some("Text"))
+            .map(|node| text(node, "text").trim());
+        texts.find(|text| !text.is_empty()).map(str::to_owned)
+    }
+
+    /// What pressing the button `node` answers now. Nothing is sent and the
+    /// surface stays as it is.
+    pub fn choice(&mut self, node: NodeId) -> Result<Choice> {
         let node = self.node(node).context("버튼이 사라졌습니다")?;
         if is_blocked(node) {
-            bail!("아직 채우지 않은 항목이 있습니다");
+            let failed = node.validation.iter().flat_map(|checks| &checks.errors);
+            let mut missing = failed.map(|message| message.trim());
+            bail!(
+                "{}",
+                missing
+                    .find(|message| !message.is_empty())
+                    .unwrap_or("아직 채우지 않은 항목이 있습니다")
+            );
         }
         let Some(Prop::Action(action)) = node.prop("action") else {
             bail!("버튼에 동작이 없습니다");
@@ -141,33 +234,28 @@ impl Surface {
             .map(|message| message.to_json())
             .find(|message| message.get("action").is_some())
             .context("답장을 보내는 버튼이 아닙니다")?;
-        Ok(answer(&sent))
+        Ok(choice(sent))
     }
 }
 
-/// The text of an answer first, for a person or an agent reading the mail, and
-/// then the action itself.
-fn answer(message: &Value) -> Answer {
+/// Puts the action in `message` into words.
+fn choice(message: Value) -> Choice {
     let action = &message["action"];
     let text = match action["userMessage"].as_str() {
-        Some(text) if !text.trim().is_empty() => text.to_owned(),
-        _ => {
-            let context = action["context"].as_object().into_iter().flatten();
-            let values: Vec<String> = context
-                .map(|(key, value)| format!("{key}: {}", plain(value)))
-                .collect();
-            let name = action["name"].as_str().unwrap_or_default();
-            format!("[{name}] {}", values.join(", ")).trim().to_owned()
-        }
+        Some(text) if !text.trim().is_empty() => text.trim().to_owned(),
+        _ => described(action),
     };
-    let mut timeless = action.clone();
-    if let Some(fields) = timeless.as_object_mut() {
-        fields.remove("timestamp");
-    }
-    Answer {
-        body: format!("{text}\n\n{FENCE}\n{message}\n```"),
-        meaning: timeless.to_string(),
-    }
+    Choice { text, message }
+}
+
+/// The name and the values of `action`.
+fn described(action: &Value) -> String {
+    let context = action["context"].as_object().into_iter().flatten();
+    let values: Vec<String> = context
+        .map(|(key, value)| format!("{key}: {}", plain(value)))
+        .collect();
+    let name = action["name"].as_str().unwrap_or_default();
+    format!("[{name}] {}", values.join(", ")).trim().to_owned()
 }
 
 fn plain(value: &Value) -> String {
@@ -200,11 +288,38 @@ pub fn is_blocked(node: &Node) -> bool {
         .is_some_and(|checks| !checks.is_valid)
 }
 
+/// The address the button `node` opens, when that is what it does.
+pub fn link(node: &Node) -> Option<&str> {
+    let Some(Prop::Action(action)) = node.prop("action") else {
+        return None;
+    };
+    let call = &action["functionCall"];
+    (call["@call"] == "openUrl")
+        .then(|| call["args"]["url"].as_str())
+        .flatten()
+}
+
 /// Whether `node` is a component this app can draw.
 pub fn kind(node: &Node) -> Option<&str> {
     match node.state {
         NodeState::Resolved => node.kind.as_deref(),
         _ => None,
+    }
+}
+
+/// The name of a component of the catalog that this app does not draw.
+pub fn undrawn(kind: &str) -> Option<&str> {
+    match kind {
+        "Text" | "Column" | "Row" | "Card" | "Divider" | "Tabs" | "Image" | "ChoicePicker"
+        | "CheckBox" | "TextField" | "Button" => None,
+        "Slider" => Some("슬라이더"),
+        "DateTimeInput" => Some("날짜와 시간 입력"),
+        "List" => Some("목록"),
+        "Modal" => Some("대화 상자"),
+        "Icon" => Some("아이콘"),
+        "Video" => Some("동영상"),
+        "AudioPlayer" => Some("소리"),
+        other => Some(other),
     }
 }
 
@@ -299,6 +414,13 @@ pub mod tests {
 
     pub const COMPARE: &str = include_str!("../examples/compare.json");
 
+    pub fn chosen(text: &str) -> Choice {
+        Choice {
+            text: text.into(),
+            message: json!({"action": {"name": "test"}}),
+        }
+    }
+
     pub fn find(surface: &Surface, component: &str) -> NodeId {
         let nodes = surface.nodes();
         let node = nodes.iter().find(|node| node.component_id == component);
@@ -330,12 +452,17 @@ pub mod tests {
     fn answers_with_what_was_chosen_and_typed() {
         let mut surface = Surface::parse(COMPARE).unwrap();
         let (pick, note) = (find(&surface, "pick"), find(&surface, "note"));
+        assert!(surface.has_inputs() && !surface.is_touched());
         surface.enter(pick, json!(["b"])).unwrap();
+        assert!(surface.is_touched());
         surface.enter(note, json!("여백이 더 좋아요")).unwrap();
 
-        let answer = surface.press(find(&surface, "send")).unwrap().body;
+        let choice = surface.choice(find(&surface, "send")).unwrap();
+        let answer = answer(Some(&choice), " 배지는 빼 주세요\n");
         assert!(
-            answer.starts_with("시안 b 선택. 메모: 여백이 더 좋아요\n"),
+            answer.starts_with(
+                "시안 b 선택. 메모: 여백이 더 좋아요\n\n배지는 빼 주세요\n\n```a2ui\n"
+            ),
             "{answer}"
         );
         let action = action(&answer);
@@ -351,36 +478,68 @@ pub mod tests {
         let mut surface = Surface::parse(COMPARE).unwrap();
         let send = find(&surface, "send");
         assert!(is_blocked(surface.node(send).unwrap()));
-        assert!(surface.press(send).is_err());
+        let missing = surface.choice(send).unwrap_err().to_string();
+        assert_eq!(missing, "시안을 골라 주세요.", "in the sender's words");
         let pick = find(&surface, "pick");
         surface.enter(pick, json!(["a"])).unwrap();
-        assert!(surface.press(send).is_ok());
+        assert!(surface.choice(send).is_ok());
     }
 
     #[test]
     fn describes_an_action_that_has_no_message() {
         let sent = json!({"action": {"name": "go", "context": {"to": ["a", "b"], "n": 2}}});
-        assert!(
-            answer(&sent).body.starts_with("[go] to: a, b, n: 2\n"),
-            "{}",
-            answer(&sent).body
-        );
+        let sent = choice(sent);
+        assert_eq!(sent.text, "[go] to: a, b, n: 2");
+        assert_eq!(sent.data(), None, "the text says it");
         let blank = json!({"action": {"name": "go", "userMessage": " "}});
-        assert!(answer(&blank).body.starts_with("[go]\n"));
+        assert_eq!(choice(blank).text, "[go]");
     }
 
     #[test]
-    fn two_presses_mean_the_same_until_the_choice_changes() {
+    fn tells_what_a_program_reads_besides_the_text() {
+        let sent = json!({"action":
+            {"name": "deploy", "userMessage": "아니요", "context": {"approve": true}}});
+        assert_eq!(
+            choice(sent).data().as_deref(),
+            Some("[deploy] approve: true")
+        );
+    }
+
+    #[test]
+    fn plain_words_are_the_whole_answer() {
+        assert_eq!(answer(None, " 네\n"), "네");
+        assert_eq!(answer(None, " "), "");
+    }
+
+    #[test]
+    fn asking_what_a_button_answers_changes_nothing() {
         let mut surface = Surface::parse(COMPARE).unwrap();
         let (pick, send) = (find(&surface, "pick"), find(&surface, "send"));
         surface.enter(pick, json!(["a"])).unwrap();
-        let first = surface.press(send).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let again = surface.press(send).unwrap();
-        assert_ne!(first.body, again.body);
-        assert_eq!(first.meaning, again.meaning);
-        surface.enter(pick, json!(["b"])).unwrap();
-        assert_ne!(surface.press(send).unwrap().meaning, first.meaning);
+        let before = format!("{:?}", surface.nodes());
+        let first = surface.choice(send).unwrap();
+        assert_eq!(surface.choice(send).unwrap().text, first.text);
+        assert_eq!(format!("{:?}", surface.nodes()), before);
+    }
+
+    #[test]
+    fn a_button_that_opens_a_link_is_not_an_answer() {
+        let event = json!({"event": {"name": "go"}});
+        let open =
+            json!({"functionCall": {"@call": "openUrl", "args": {"url": "https://example.com"}}});
+        let block = json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": a2ui_catalog_basic::CATALOG_ID,
+            "components": [
+                {"id": "root", "component": "Row", "children": ["link", "go"]},
+                {"id": "link", "component": "Button", "child": "text", "action": open},
+                {"id": "go", "component": "Button", "child": "text", "action": event},
+                {"id": "text", "component": "Text", "text": "가기"}]}});
+        let surface = Surface::parse(&block.to_string()).unwrap();
+        assert_eq!(surface.answering_buttons(), [find(&surface, "go")]);
+        let address = |id| link(surface.node(find(&surface, id)).unwrap());
+        assert_eq!(address("link"), Some("https://example.com"));
+        assert_eq!(address("go"), None);
+        assert_eq!(surface.first_text().as_deref(), Some("가기"));
     }
 
     #[test]
@@ -416,6 +575,19 @@ pub mod tests {
         ] {
             assert!(Surface::parse(&block).is_err(), "{block}");
         }
+    }
+
+    #[test]
+    fn tells_when_a_part_is_not_drawn() {
+        assert!(!Surface::parse(COMPARE).unwrap().has_undrawn());
+        let block = json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": a2ui_catalog_basic::CATALOG_ID,
+            "components": [
+                {"id": "root", "component": "Column", "children": ["text", "slider"]},
+                {"id": "text", "component": "Text", "text": "세기"},
+                {"id": "slider", "component": "Slider", "value": 3, "min": 0, "max": 9}]}});
+        let surface = Surface::parse(&block.to_string()).unwrap();
+        assert!(surface.has_undrawn() && !surface.has_inputs());
     }
 
     #[test]

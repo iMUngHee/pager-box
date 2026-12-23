@@ -1,29 +1,42 @@
 //! Draws an A2UI surface with this app's own components.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use a2ui_runtime::{NodeId, Prop};
+use a2ui_runtime::{Node, NodeId, Prop};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::media;
-use crate::surface::{self, Answer, Surface};
+use crate::reveal::reveal;
+use crate::rich_text::{is_web, open_link, rich_text};
+use crate::surface::{self, Choice, Surface};
+use crate::{media, theme};
 
 const PICTURE_HEIGHT: Pixels = px(260.);
 /// Bounds the memory one message's pictures take.
 const MAX_PICTURES: usize = 8;
 
-/// The person pressed a button.
-pub struct Answered(pub Answer);
+/// The person pressed a button that answers.
+pub struct Pressed(pub Choice);
 
-impl EventEmitter<Answered> for SurfaceView {}
+impl EventEmitter<Pressed> for SurfaceView {}
+
+/// The one button that answers. It is drawn below the message, next to the
+/// person's own words, instead of inside the surface.
+pub struct MainButton {
+    pub label: String,
+    /// What it answers now, or what is still missing.
+    pub choice: Result<Choice, String>,
+}
 
 #[derive(Clone)]
 enum Field {
@@ -39,11 +52,19 @@ enum Picture {
 }
 
 pub struct SurfaceView {
-    surface: Surface,
+    /// Shared with the mail, so what was entered outlives the window.
+    surface: Rc<RefCell<Surface>>,
+    /// Scrolls the message this surface is part of.
+    scroll: ScrollHandle,
     /// Whether the sender is on this machine, so its file paths are ours.
     local: bool,
     fields: HashMap<NodeId, (Field, Subscription)>,
     open_tabs: HashMap<NodeId, usize>,
+    /// The only button that answers, unless there are several.
+    main_button: Option<NodeId>,
+    /// The focus of each button that answers.
+    buttons: HashMap<NodeId, FocusHandle>,
+    hovered: Option<NodeId>,
     pictures: HashMap<String, Picture>,
     /// The URL of the picture the person asked to see large.
     enlarged: Option<String>,
@@ -52,12 +73,22 @@ pub struct SurfaceView {
 }
 
 impl SurfaceView {
-    pub fn new(surface: Surface, local: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        surface: Rc<RefCell<Surface>>,
+        local: bool,
+        scroll: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             surface,
+            scroll,
             local,
             fields: HashMap::new(),
             open_tabs: HashMap::new(),
+            main_button: None,
+            buttons: HashMap::new(),
+            hovered: None,
             pictures: HashMap::new(),
             enlarged: None,
             problem: None,
@@ -75,17 +106,54 @@ impl SurfaceView {
         this
     }
 
-    /// Stops or allows pressing the surface's buttons.
+    /// Stops or allows changing and answering.
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
-        self.disabled = disabled;
-        cx.notify();
+        if self.disabled != disabled {
+            self.disabled = disabled;
+            cx.notify();
+        }
+    }
+
+    pub fn main_button(&self) -> Option<MainButton> {
+        let id = self.main_button?;
+        let mut surface = self.surface.borrow_mut();
+        let label = button_label(&surface, surface.node(id)?);
+        let choice = surface.choice(id).map_err(|error| format!("{error:#}"));
+        Some(MainButton { label, choice })
+    }
+
+    /// Whether buttons inside the surface answer.
+    pub fn has_buttons(&self) -> bool {
+        self.main_button.is_none() && !self.buttons.is_empty()
+    }
+
+    /// What the button under the pointer or the keyboard focus answers.
+    pub fn pointed_choice(&self, window: &Window) -> Option<Choice> {
+        let focused = || {
+            let mut buttons = self.buttons.iter();
+            buttons.find_map(|(id, focus)| focus.is_focused(window).then_some(*id))
+        };
+        let id = self.hovered.or_else(focused)?;
+        self.surface.borrow_mut().choice(id).ok()
     }
 
     /// Brings the text fields and pictures in line with the surface.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut inputs = Vec::new();
         let mut urls = Vec::new();
-        for node in self.surface.nodes() {
+        let surface = self.surface.clone();
+        let surface = surface.borrow();
+        let answering = surface.answering_buttons();
+        self.main_button = match answering[..] {
+            [only] => Some(only),
+            _ => None,
+        };
+        self.buttons.retain(|id, _| answering.contains(id));
+        for id in answering {
+            self.buttons.entry(id).or_insert_with(|| cx.focus_handle());
+        }
+        self.hovered = self.hovered.filter(|id| self.buttons.contains_key(id));
+        for node in surface.nodes() {
             match surface::kind(node) {
                 Some("TextField") => {
                     let held = surface::value(node, "value");
@@ -105,6 +173,7 @@ impl SurfaceView {
                 _ => {}
             }
         }
+        drop(surface);
 
         self.fields
             .retain(|id, _| inputs.iter().any(|(kept, ..)| kept == id));
@@ -218,66 +287,103 @@ impl SurfaceView {
     }
 
     fn enter(&mut self, node: NodeId, value: Value, window: &mut Window, cx: &mut Context<Self>) {
-        self.problem = self
-            .surface
-            .enter(node, value)
+        if self.disabled {
+            return;
+        }
+        let entered = self.surface.borrow_mut().enter(node, value);
+        self.problem = entered
             .err()
             .map(|error| format!("입력을 저장하지 못했습니다: {error:#}").into());
         self.sync(window, cx);
     }
 
-    fn press(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+    fn press(&mut self, node: NodeId, cx: &mut Context<Self>) {
         // A second click can arrive before the disabled button is drawn.
         if self.disabled {
             return;
         }
-        match self.surface.press(node) {
-            Ok(answer) => {
-                self.problem = None;
-                cx.emit(Answered(answer));
-            }
+        let choice = self.surface.borrow_mut().choice(node);
+        self.problem = None;
+        match choice {
+            Ok(choice) => cx.emit(Pressed(choice)),
             Err(error) => self.problem = Some(format!("{error:#}").into()),
         }
-        self.sync(window, cx);
+        cx.notify();
     }
 
-    fn children(&self, prop: Option<&Prop>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        match prop {
-            Some(Prop::Node(id)) => vec![self.draw(*id, cx)],
-            Some(Prop::Nodes(ids)) => ids.iter().map(|id| self.draw(*id, cx)).collect(),
-            _ => Vec::new(),
+    /// Whether nothing is left of `id` without the main button.
+    fn is_bare(&self, surface: &Surface, id: NodeId) -> bool {
+        if self.main_button == Some(id) {
+            return true;
+        }
+        let Some(node) = surface.node(id) else {
+            return true;
+        };
+        match (surface::kind(node), node.prop("children")) {
+            (Some("Column" | "Row"), Some(Prop::Nodes(ids))) => {
+                ids.iter().all(|id| self.is_bare(surface, *id))
+            }
+            (Some("Card"), _) => match node.prop("child") {
+                Some(Prop::Node(child)) => self.is_bare(surface, *child),
+                _ => true,
+            },
+            _ => false,
         }
     }
 
-    fn draw(&self, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
-        let Some(node) = self.surface.node(id) else {
+    fn children(
+        &self,
+        surface: &Surface,
+        prop: Option<&Prop>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ids = match prop {
+            Some(Prop::Node(id)) => std::slice::from_ref(id),
+            Some(Prop::Nodes(ids)) => ids.as_slice(),
+            _ => &[],
+        };
+        ids.iter()
+            .filter(|id| !self.is_bare(surface, **id))
+            .map(|id| self.draw(surface, *id, cx))
+            .collect()
+    }
+
+    fn draw(&self, surface: &Surface, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
+        let Some(node) = surface.node(id) else {
             return Empty.into_any_element();
         };
         let muted = cx.theme().muted_foreground;
         let name = |part: &str| -> SharedString { format!("{}:{part}", node.instance_id).into() };
         let content = match surface::kind(node) {
             Some("Text") => {
-                let text = div().child(surface::text(node, "text").to_owned());
+                let text = surface::text(node, "text").to_owned();
+                let text = div().child(rich_text(name("text"), text));
                 match surface::text(node, "variant") {
-                    "caption" => text.text_sm().text_color(muted),
-                    _ => text,
+                    "caption" => text.text_size(theme::SMALL).text_color(muted),
+                    _ => text.text_size(theme::READING),
                 }
             }
             Some("Column") => div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .children(self.children(node.prop("children"), cx)),
+                .gap(if self.is_root(surface, id) {
+                    px(18.)
+                } else {
+                    px(10.)
+                })
+                .children(self.children(surface, node.prop("children"), cx)),
             Some("Row") => div()
                 .flex()
                 .gap_3()
-                .children(self.children(node.prop("children"), cx)),
+                .when(has_loose_buttons(surface, node), |row| row.flex_wrap())
+                .children(self.children(surface, node.prop("children"), cx)),
             Some("Card") => div()
                 .p_3()
-                .rounded_lg()
+                .rounded(px(10.))
                 .border_1()
-                .border_color(cx.theme().border)
-                .children(self.children(node.prop("child"), cx)),
+                .border_color(rgb(theme::LINE))
+                .bg(rgb(theme::BLOCK))
+                .children(self.children(surface, node.prop("child"), cx)),
             Some("Divider") => div().h(px(1.)).w_full().bg(cx.theme().border),
             Some("Tabs") => {
                 let tabs = surface::entries(node, "tabs");
@@ -300,14 +406,18 @@ impl SurfaceView {
                     .flex_col()
                     .gap_3()
                     .child(bar)
-                    .children(self.children(child, cx))
+                    .children(self.children(surface, child, cx))
             }
-            Some("Image") => self.draw_picture(
-                name("image"),
-                surface::text(node, "url").to_owned(),
-                surface::text(node, "description").to_owned(),
-                cx,
-            ),
+            Some("Image") => div().child(reveal(
+                name("place"),
+                &self.scroll,
+                self.draw_picture(
+                    name("image"),
+                    surface::text(node, "url").to_owned(),
+                    surface::text(node, "description").to_owned(),
+                    cx,
+                ),
+            )),
             Some("ChoicePicker") => {
                 let chosen = surface::selected(node);
                 let many = surface::text(node, "variant") == "multipleSelection";
@@ -318,19 +428,27 @@ impl SurfaceView {
                         let label = surface::field_text(option, "label").to_owned();
                         let on = chosen.contains(&value.as_str());
                         let key = name(&value);
+                        let place = name(&format!("{value}:place"));
                         let choose = cx.listener(move |this: &mut Self, _: &bool, window, cx| {
-                            if let Some(node) = this.surface.node(id) {
-                                let next = surface::after_choosing(node, &value);
+                            let next = this
+                                .surface
+                                .borrow()
+                                .node(id)
+                                .map(|node| surface::after_choosing(node, &value));
+                            if let Some(next) = next {
                                 this.enter(id, next, window, cx);
                             }
                         });
-                        if many {
+                        let option = if many {
                             let option = Checkbox::new(key).label(label).checked(on);
-                            option.on_click(choose).into_any_element()
+                            let option = option.disabled(self.disabled).on_click(choose);
+                            option_row(option, on).into_any_element()
                         } else {
                             let option = Radio::new(key).label(label).checked(on);
-                            option.on_click(choose).into_any_element()
-                        }
+                            let option = option.disabled(self.disabled).on_click(choose);
+                            option_row(option, on).into_any_element()
+                        };
+                        reveal(place, &self.scroll, option).into_any_element()
                     })
                     .collect();
                 labelled(surface::text(node, "label"), options)
@@ -338,59 +456,60 @@ impl SurfaceView {
             Some("CheckBox") => {
                 let on = surface::value(node, "value") == Some(&Value::Bool(true));
                 let label = surface::text(node, "label").to_owned();
-                div().child(
+                div().child(reveal(
+                    name("place"),
+                    &self.scroll,
                     Checkbox::new(name("check"))
                         .label(label)
                         .checked(on)
+                        .disabled(self.disabled)
                         .on_click(cx.listener(move |this, on: &bool, window, cx| {
                             this.enter(id, json!(on), window, cx);
                         })),
-                )
+                ))
             }
             Some("TextField") => {
                 let label = surface::text(node, "label");
                 let input = self.fields.get(&id).map(|(field, _)| match field {
                     Field::Line(state) => Input::new(state)
                         .aria_label(label.to_owned())
+                        .disabled(self.disabled)
+                        .bg(rgb(theme::FIELD))
                         .into_any_element(),
                     Field::Lines(state) => Textarea::new(state)
                         .aria_label(label.to_owned())
+                        .disabled(self.disabled)
+                        .bg(rgb(theme::FIELD))
                         .into_any_element(),
                 });
+                let input = input
+                    .map(|input| reveal(name("place"), &self.scroll, input).into_any_element());
                 labelled(label, input)
             }
-            Some("Button") => {
-                let button = Button::new(name("button"))
-                    .disabled(self.disabled || surface::is_blocked(node))
-                    .on_click(cx.listener(move |this, _, window, cx| this.press(id, window, cx)));
-                let button = match surface::text(node, "variant") {
-                    "primary" => button.primary(),
-                    "borderless" => button.ghost(),
-                    _ => button.outline(),
-                };
-                // The label is the text of the child, so a click on it reaches the button.
-                let label = match node.prop("child") {
-                    Some(Prop::Node(child)) => self
-                        .surface
-                        .node(*child)
-                        .map(|child| surface::text(child, "text").to_owned())
-                        .filter(|text| !text.is_empty()),
-                    _ => None,
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(button.label(label.unwrap_or_else(|| "보내기".into())))
-            }
-            other => div().text_sm().text_color(muted).child(match other {
-                Some(kind) => format!("아직 그리지 못하는 부품: {kind}"),
-                None => format!("알 수 없는 부품: {}", node.component_id),
-            }),
+            Some("Button") => div().flex().child(reveal(
+                name("place"),
+                &self.scroll,
+                self.draw_button(surface, node, cx),
+            )),
+            other => div()
+                .text_size(theme::SMALL)
+                .text_color(muted)
+                .child(match other {
+                    Some(kind) => {
+                        let name = surface::undrawn(kind).unwrap_or(kind);
+                        format!("아직 보여 드리지 못하는 항목: {name}")
+                    }
+                    None => format!("알 수 없는 항목: {}", node.component_id),
+                }),
         };
 
         let failed = node.validation.iter().flat_map(|checks| &checks.errors);
-        let failed = failed.map(|message| div().text_sm().text_color(muted).child(message.clone()));
+        let failed = failed.map(|message| {
+            div()
+                .text_size(theme::SMALL)
+                .text_color(muted)
+                .child(message.clone())
+        });
         let content = content.children(failed);
         match surface::value(node, "weight").and_then(Value::as_f64) {
             Some(weight) if weight > 0. => content
@@ -401,6 +520,42 @@ impl SurfaceView {
                 .into_any_element(),
             _ => content.min_w_0().into_any_element(),
         }
+    }
+
+    fn is_root(&self, surface: &Surface, id: NodeId) -> bool {
+        surface.root() == Some(id)
+    }
+
+    fn draw_button(&self, surface: &Surface, node: &Node, cx: &mut Context<Self>) -> Button {
+        let id = node.id;
+        let button = Button::new(SharedString::from(format!("{}:button", node.instance_id)))
+            .label(button_label(surface, node));
+        let button = match surface::text(node, "variant") {
+            "primary" => button.primary(),
+            "borderless" => button.ghost(),
+            _ => button.outline(),
+        };
+        if let Some(address) = surface::link(node).map(str::to_owned) {
+            return button
+                .disabled(!is_web(&address))
+                .tooltip(address.clone())
+                .on_click(move |_, _, cx| open_link(&address, cx));
+        }
+        let button = match self.buttons.get(&id) {
+            Some(focus) => button.track_focus(focus),
+            None => button,
+        };
+        button
+            .disabled(self.disabled || surface::is_blocked(node))
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if *over {
+                    this.hovered = Some(id);
+                } else if this.hovered == Some(id) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.press(id, cx)))
     }
 
     fn draw_picture(
@@ -417,10 +572,10 @@ impl SurfaceView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
+            .rounded(px(6.))
             .overflow_hidden()
-            .bg(cx.theme().muted)
-            .text_sm()
+            .bg(rgb(theme::WINDOW))
+            .text_size(theme::SMALL)
             .text_color(muted);
         match self.pictures.get(&url) {
             Some(Picture::Ready(image)) => frame.child(
@@ -430,6 +585,12 @@ impl SurfaceView {
                     .cursor_pointer()
                     .role(accesskit::Role::Button)
                     .aria_label(format!("{description} 크게 보기"))
+                    .focusable()
+                    .tab_index(0)
+                    .rounded(px(6.))
+                    .border_2()
+                    .border_color(transparent_black())
+                    .focus_visible(|frame| frame.border_color(rgb(theme::ACCENT_INK)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.enlarged = Some(url.clone());
                         cx.notify();
@@ -450,6 +611,46 @@ pub fn picture(image: &Arc<RenderImage>) -> Img {
         .object_fit(ObjectFit::Contain)
 }
 
+/// Whether `row` holds buttons and shares its width by no weights. They go to
+/// the next line where the row is too narrow, instead of losing their text.
+fn has_loose_buttons(surface: &Surface, row: &Node) -> bool {
+    let Some(Prop::Nodes(ids)) = row.prop("children") else {
+        return false;
+    };
+    let nodes = || ids.iter().filter_map(|id| surface.node(*id));
+    nodes().any(|node| surface::kind(node) == Some("Button"))
+        && nodes().all(|node| surface::value(node, "weight").is_none())
+}
+
+/// The text of the button's child.
+fn button_label(surface: &Surface, button: &Node) -> String {
+    let child = match button.prop("child") {
+        Some(Prop::Node(child)) => surface.node(*child),
+        _ => None,
+    };
+    child
+        .map(|child| surface::text(child, "text").trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "보내기".into())
+}
+
+/// The whole row is the option, so the click target is not only its mark.
+fn option_row<T: Styled>(option: T, on: bool) -> T {
+    let (edge, behind) = if on {
+        (theme::ACCENT_INK, theme::SELECTED)
+    } else {
+        (theme::LINE, theme::BLOCK)
+    };
+    option
+        .w_full()
+        .px_3()
+        .py(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(rgb(edge))
+        .bg(rgb(behind))
+}
+
 fn labelled(label: &str, content: impl IntoIterator<Item = AnyElement>) -> Div {
     div()
         .flex()
@@ -457,7 +658,7 @@ fn labelled(label: &str, content: impl IntoIterator<Item = AnyElement>) -> Div {
         .gap_2()
         .child(
             div()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(label.to_owned()),
         )
         .children(content)
@@ -489,11 +690,14 @@ impl Field {
 
 impl Render for SurfaceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = self.surface.root().map(|root| self.draw(root, cx));
+        let surface = self.surface.clone();
+        let surface = surface.borrow();
+        let root = surface.root().filter(|root| !self.is_bare(&surface, *root));
+        let root = root.map(|root| self.draw(&surface, root, cx));
         let problem = self.problem.clone().map(|problem| {
             div()
                 .mt_2()
-                .text_sm()
+                .text_size(theme::SMALL)
                 .text_color(cx.theme().danger)
                 .child(problem)
         });
@@ -507,63 +711,150 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{ScrollHandle, TestAppContext, px};
 
-    use super::{Answered, Picture, SurfaceView};
+    use super::{Picture, Pressed, SurfaceView};
     use crate::surface::Surface;
     use crate::surface::tests::{COMPARE, find};
 
+    fn shared(block: &str) -> Rc<RefCell<Surface>> {
+        Rc::new(RefCell::new(Surface::parse(block).unwrap()))
+    }
+
     #[gpui_kit::test]
-    fn choosing_typing_and_pressing_make_one_answer(cx: &mut TestAppContext) {
+    fn choosing_and_typing_decide_what_the_main_button_answers(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        let surface = shared(COMPARE);
+        let held = surface.clone();
         let (view, cx) = cx.add_window_view(|window, cx| {
-            SurfaceView::new(Surface::parse(COMPARE).unwrap(), true, window, cx)
-        });
-        let answers = Rc::new(RefCell::new(Vec::new()));
-        let heard = answers.clone();
-        let _answers = cx.update(|_, cx| {
-            cx.subscribe(&view, move |_, Answered(body), _| {
-                heard.borrow_mut().push(body.body.clone());
-            })
+            SurfaceView::new(held, true, ScrollHandle::new(), window, cx)
         });
 
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.click("send:button", cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            let button = view.main_button().unwrap();
+            assert_eq!(button.label, "이걸로 결정");
+            assert!(button.choice.is_err(), "nothing is chosen yet");
+            assert!(!view.has_buttons());
         });
-        assert!(answers.borrow().is_empty(), "nothing is chosen yet");
+        cx.update(|window, _| {
+            assert!(window.try_find("send:button").is_none(), "drawn elsewhere");
+        });
 
         cx.update(|window, cx| {
             window.click("pick:b", cx);
             window.render_frame(cx);
         });
         let field = view.read_with(cx, |view, _| {
-            view.fields[&find(&view.surface, "note")].0.clone()
+            view.fields[&find(&view.surface.borrow(), "note")].0.clone()
         });
         cx.update(|window, cx| {
             field.focus(window, cx);
             window.input("여백이 좋아요", cx);
             window.render_frame(cx);
         });
+        view.read_with(cx, |view, _| {
+            let choice = view.main_button().unwrap().choice.unwrap();
+            assert_eq!(choice.text, "시안 b 선택. 메모: 여백이 좋아요");
+        });
+
+        // Another window shows what was entered in the first.
+        let (again, cx) = cx.add_window_view(|window, cx| {
+            SurfaceView::new(surface, true, ScrollHandle::new(), window, cx)
+        });
+        again.read_with(cx, |view, cx| {
+            let note = &view.fields[&find(&view.surface.borrow(), "note")].0;
+            assert_eq!(note.value(cx), "여백이 좋아요");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn one_of_several_buttons_answers_in_place(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let button = |id: &str| {
+            serde_json::json!({"id": id, "component": "Button", "child": "text",
+                "action": {"event": {"name": id}}})
+        };
+        let block = serde_json::json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": a2ui_catalog_basic::CATALOG_ID,
+            "components": [
+                {"id": "root", "component": "Row", "children": ["yes", "no"]},
+                button("yes"), button("no"),
+                {"id": "text", "component": "Text", "text": "가기"}]}});
+        let surface = shared(&block.to_string());
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SurfaceView::new(surface, true, ScrollHandle::new(), window, cx)
+        });
+        let pressed = Rc::new(RefCell::new(Vec::new()));
+        let heard = pressed.clone();
+        let _presses = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, Pressed(choice), _| {
+                heard.borrow_mut().push(choice.text.clone());
+            })
+        });
+
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            assert!(view.read(cx).has_buttons());
+            window.hover("no:button", cx);
+        });
+        cx.update(|window, cx| {
+            let choice = view.read(cx).pointed_choice(window).unwrap();
+            assert_eq!(choice.text, "[no]");
+            window.click("yes:button", cx);
+        });
+        assert_eq!(*pressed.borrow(), ["[yes]"]);
+
+        view.update(cx, |view, cx| view.set_disabled(true, cx));
         cx.update(|window, cx| {
             window.render_frame(cx);
-            window.click("send:button", cx);
+            window.click("no:button", cx);
         });
-        let answers = answers.borrow();
-        assert_eq!(answers.len(), 1);
-        assert!(
-            answers[0].starts_with("시안 b 선택. 메모: 여백이 좋아요\n"),
-            "{}",
-            answers[0]
+        assert_eq!(
+            pressed.borrow().len(),
+            1,
+            "a stopped surface answers nothing"
         );
+    }
+
+    #[gpui_kit::test]
+    fn buttons_that_do_not_fit_go_to_the_next_line(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let ids: Vec<String> = (0..12).map(|id| format!("b{id}")).collect();
+        let mut components = vec![
+            serde_json::json!({"id": "root", "component": "Row", "children": ids}),
+            serde_json::json!({"id": "text", "component": "Text", "text": "내일 오전에 배포하기"}),
+        ];
+        components.extend(ids.iter().map(|id| {
+            serde_json::json!({"id": id, "component": "Button", "child": "text",
+                "action": {"event": {"name": id}}})
+        }));
+        let block = serde_json::json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": a2ui_catalog_basic::CATALOG_ID,
+            "components": components}});
+        let surface = shared(&block.to_string());
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            SurfaceView::new(surface, true, ScrollHandle::new(), window, cx)
+        });
+        cx.simulate_resize(gpui_kit::size(px(500.), px(400.)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (first, last) = (
+                window.find("b0:button").bounds(),
+                window.find("b11:button").bounds(),
+            );
+            assert!(last.top() >= first.bottom(), "{first:?} {last:?}");
+            assert_eq!(last.size, first.size);
+        });
     }
 
     #[gpui_kit::test]
     fn a_picture_from_another_machine_says_why_it_is_missing(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            SurfaceView::new(Surface::parse(COMPARE).unwrap(), false, window, cx)
+            SurfaceView::new(shared(COMPARE), false, ScrollHandle::new(), window, cx)
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| {

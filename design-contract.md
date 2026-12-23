@@ -1,0 +1,269 @@
+# design-contract.md
+
+## Scope & Inheritance
+
+- Covers the whole pager-box app: menu bar item, notifications, main window, and every
+  component an agent may place in a message. No parent contract.
+- Medium: macOS desktop app. Toolkit: GPUI 0.3 through `gpui-kit` 1.1 with
+  gpui-component 1.1.
+- Host ceiling: no native vibrancy sheets, no web view, no video or audio playback; shadows,
+  gradients, rounded clipping, custom fonts and per-pixel positioning are all available.
+  The basic A2UI parts Video and AudioPlayer are shown as a file row.
+- Last updated: 2026-12-23. Depth: App.
+
+## Surface Type & Craft Profile
+
+An inbox whose items are small working surfaces. It optimises for answering well in few
+actions: seeing what needs an answer, deciding with the evidence in view, and knowing exactly
+what will be sent.
+
+| Reference | Source | Used for |
+| --- | --- | --- |
+| Discord Components V2 | https://docs.discord.com/developers/components/reference | Component floor |
+| Linear inbox | https://linear.app/docs/inbox | Look: queue, panel, palette |
+| Missive | https://missiveapp.com | Compared, not used |
+| Slack Block Kit | https://docs.slack.dev/reference/block-kit/blocks/ | Table, chart, plan and task blocks |
+| LangChain Agent Inbox | https://github.com/langchain-ai/agent-inbox | Notify / question / review split |
+
+## Product Context
+
+One person runs several coding-agent sessions on this Mac and on remote machines. Sessions
+send mail through pager; this app is that person's inbox. Success: a question is answered
+without opening the terminal the session runs in. Out of scope: starting or steering
+sessions, group conversations, mobile.
+
+## UX Model
+
+Screens: menu bar item with count → main window (inbox list, open message) → past mail (the
+same list area, switched from the row at its foot) → picture viewer,
+send confirmation (only for signed approvals), settings.
+
+### Component catalog
+
+The floor is every Discord Components V2 part. `basic` parts come from the A2UI basic
+catalog; `own` parts are added by this app's catalog, which extends the basic one.
+
+| Need | Discord V2 | pager-box | Source |
+| --- | --- | --- | --- |
+| Text with Markdown | Text Display | Text | basic |
+| Groups | Container, Section, Separator | Card, Row, Column, Divider, accent colour | basic + own |
+| Folding | Collapsible | Collapsible | own |
+| Tabs | — | Tabs | basic |
+| Pictures | Thumbnail, Media Gallery | Image, Gallery | basic + own |
+| Files | File, File Upload | File, FilePicker | own |
+| Buttons | Button, Action Row, Overflow Menu | Button, Menu | basic + own |
+| Text entry | Text Input, Label | TextField | basic |
+| Pick one or many | Selects, Radio Group, Checkbox Group, Checkbox | ChoicePicker (cards, chips, menu), CheckBox, Switch | basic + own |
+| Sessions as options | User, Role, Channel Select | SessionPicker | own |
+| Colour | Color Picker | ColorPicker | own |
+| Dialog form | Modal | Modal | basic |
+| Compare pictures | — | Compare (side by side, wipe, alternate) | own |
+| Point at a place | — | Pins on a picture | own |
+| Code | — | Code (highlighted, copy) | own |
+| Changes | — | Diff with a decision per hunk | own |
+| Data | — | Table (sort, select), Chart (line, bar, area), Stat | own |
+| Progress | — | Steps, Progress, updated by later mail | own |
+| Order | — | Rank (drag and up/down buttons) | own |
+| Amount | — | Slider, Rating, Number | basic + own |
+| Date | — | DateTimeInput with a calendar | basic |
+| Warning | — | Alert | own |
+
+### Objects and actions
+
+| Object | Create | Open | Edit | Remove | Sort | Find | Select many | Undo | Mouse | Keyboard |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Message | no — sessions create it | yes — list row | no — it is the sender's text | open — pager has no delete for one message | no — needs an answer first, then newest | yes — search field | no — each one is a decision | yes — "Mark unread" for a read notice, kept by the app | yes | yes — J / K, Enter |
+| Answer | yes — parts and reply field | yes — preview above Send | yes — until sent | yes — by hand, or with the mail | n/a | n/a | n/a | no — the receiver may already have acted; the preview is the safeguard | yes | yes — Tab, Space, ⌘Enter |
+| Session | no — appears with its first mail | yes — filter by sender | no — named by pager | no — owned by pager | no — most recent first | yes — same search field | no | n/a | yes | yes |
+| Picture | no | yes — click to enlarge | yes — add pins | yes — remove a pin | n/a | n/a | n/a | yes — remove a pin | yes | yes — arrows, + / −, Esc |
+| Code, table, diff | no | yes — in place | no | no | yes — table headers | no | yes — table rows, hunks | yes — before sending | yes | yes |
+| Signed approval | no | yes — drawn by the app only | no | n/a | n/a | n/a | no | no — confirmed with Touch ID | yes | yes |
+
+Rules that change the result: a local sender's session can end (the reply is refused and the
+draft stays); a remote sender gets the reply only after relay; buttons an agent defines send
+an ordinary reply and never count as signed approval.
+
+### Journeys
+
+```text
+J1 — Answer a question
+1. Mail arrives → menu bar count rises, a notification names the sender and title.
+2. Click the notification → the window opens on that message.
+3. Choose options, move the wipe, add a note → the preview above Send shows the exact text.
+4. ⌘Enter → the button shows sending, then the message leaves the inbox and the next one
+   that needs an answer opens at once.
+
+J1b — Sending fails
+1. Follow J1 to step 4 with pager failing → the choices stay, the reason shows, and the main
+   button says "다시 보내기".
+2. Try again → continue from J1 step 4. If only marking read failed, the answer is not sent again.
+
+J1c — The sender's session has ended, or another session took its name
+1. Send to an ended session → pager keeps the answer; the app says "남겼지만, 지금은 읽을 세션이
+   없습니다" instead of a plain "보냈습니다".
+2. Send to a name another session holds now → nothing is sent, the draft stays, and "답 복사" is
+   offered.
+
+J1e — pager does not say whether it has the answer
+1. pager hangs or is killed → after 30 seconds the answer is locked as "확인하는 중" and tried
+   again unchanged until pager confirms it. It is stored once, also after a restart of the app.
+2. "그만 확인하고 고치기" → the draft is free again; its tooltip says that two answers can arrive.
+
+J1d — Window closed while sending
+1. Close the window during J1 step 4 → sending goes on; failure raises a notification that
+   reopens the message with its draft.
+
+J2 — Read a notice
+1. Open a notice → it shows "확인" and an optional reply field.
+2. 확인 (E) → it leaves the inbox; "Mark unread" in past mail brings it back.
+
+J3 — Review a change
+1. Open a review → each hunk has Accept and Reject; the footer counts what is undecided.
+2. Reject one → a reason field opens under it.
+3. Send → the reply lists each hunk with its decision and reason.
+
+J4 — Compare pictures
+1. Open → both pictures side by side. 2. Switch to wipe or alternate → same place, same scale.
+3. Turn on pins, click a place, write → the note is numbered and joins the answer.
+
+J5 — A part the app cannot draw
+1. The part's place says it cannot be shown, the bar warns that it cannot be changed, and the
+   text answer still works.
+2. A surface that fails to parse → the message text, the reason to pass on, and a plain reply
+   field.
+
+J6 — First run and empty
+1. The app registers "me" at start and every hour. If another session holds the name, the panel
+   says so with the command that takes it back.
+2. No mail → the command that sends a test.
+
+J7 — Find old mail
+1. Type in search → sender, title and text match. Inbox matches come
+   first, then past mail under its own heading.
+2. No match → says what was searched; Esc clears.
+3. Without a search: "지난 메일" at the foot of the list → past mail, one row per session with
+   its newest title and count, newest session first; a row unfolds to that session's mail by time.
+4. Open an answered message → the sent text comes first, then its parts, frozen as chosen.
+```
+
+## Data & State Model
+
+- Message: sender name, machine, kind (notice, question), title, time, body, parts,
+  state (new, seen, answered, acknowledged). A message is a notice only when its sender marked it
+  `--kind result` or `release` and it has no button that answers; everything else is a question.
+  The title is the first line, or the first text of the surface.
+- What the person wrote or chose is kept for each message while the app runs, and the row says
+  "작성 중".
+- The inbox holds only mail that still needs something. Answered and acknowledged mail is past
+  mail and never appears in the inbox without a search.
+- Questions and reviews are never merged. Unacknowledged notices of one session share one row,
+  the newest with "외 N개"; acknowledging it acknowledges all of them that were shown.
+- Only a question or a review raises a macOS notification; a notice changes the list alone.
+- Expected load: about 60 sessions and 1,500 messages in 30 days, up to 240 in a day.
+- Past mail is shown for 30 days. pager never deletes a person's mail, so the app does the cut.
+- pager lists only mail addressed to `me`, so the app keeps its own record of answers: message
+  id, sent text, chosen values, time.
+
+| State | Shows | Way out |
+| --- | --- | --- |
+| Empty | "받은 메일이 없습니다" and the test command | Copy the command |
+| Search without result | "‘…’와 맞는 메일이 없습니다" | Clear |
+| Loading | The previous list; nothing jumps | — |
+| pager failed | Reason at the foot of the list, or in the panel while there is no mail | Tried again every 3 seconds |
+| All answered | "모두 답했습니다" and how many | — |
+| Long message | One scroll area; the footer stays visible | — |
+| Sending | Button shows progress; parts locked | — |
+
+## Interaction Model
+
+J / K move, Space and Page Down scroll the message (with Shift, and Page Up, back), R or Enter
+in the list starts an answer, ⌘Enter sends, E marks a notice done, Esc
+closes the picture viewer or leaves the field, ⌘W closes the window, ⌘F will search. A key
+that is held finishes one message, not the ones after it. New mail never moves the open message
+or takes the focus, and the list keeps the open row in view.
+
+## Visual System
+
+A triage queue and one work surface in the manner of Linear's inbox: near-black, a quiet list,
+one bordered panel that holds the message. Values below are dark; light is derived and not
+yet settled. "Sampled" means read from the pixels of `linear-home.png`.
+
+| Token | Value | Source |
+| --- | --- | --- |
+| Window | `#0b0c0d` | from Linear home, sidebar (sampled `#0a0b0c`) |
+| Panel | `#121315` | from Linear home, panel (sampled) |
+| Raised block | `#17181b` | derived: between panel and Linear's `#1a1a1b` |
+| Field | `#1a1b1e` | from Linear home (sampled `#1a1a1b`) |
+| Line / strong line | `#23252a` / `#3a3d44` | from Linear home (sampled `#23252a`) / derived |
+| Control edge, empty marks | `#6b707a`, `#8f959e` | derived: 3:1 on the panel |
+| Selected row | `#20222b` | derived: panel mixed with the accent |
+| Text / secondary | `#f2f3f5` / `#8f959e` | derived from Linear's text levels |
+| Accent / accent text | `#5e6ad2` / `#a3acf5` | departure: chosen indigo, close to Linear's |
+| Avatars | `#3f6fc4` `#a85526` `#2c7a5d` `#7257bd` `#a94668` `#5b6570` | derived: white reads at 4.5:1 |
+| Good / warning / bad text | `#5fc992` / `#e5b567` / `#f28b82` | derived for contrast on the panel |
+| Type | system font with Apple SD Gothic Neo; code in the system monospace | departure: sets Korean well |
+| Sizes | 21 title, 14 message text, 13 controls and rows, 12 secondary | derived from the capture |
+| Radius | 6 controls, 8 blocks and rows, 10 panel, 12 window | derived from the capture |
+| Spacing | 18 between parts, 34 panel side padding, 720 widest content | derived |
+| Heights | 36 answer bar controls, 32 control, 26 small control, 46 panel header, 52 row | derived |
+| Icons | Lucide outline, 16, stroke 1.75 | departure: shipped with gpui-kit |
+| Motion | switch and progress only, 150 ms; nothing moves when mail arrives | derived |
+
+## Component Rules
+
+- Every part sits in the raised block with one line around it; titles of groups are 13
+  semibold above the block, with the value or hint in secondary text beside them.
+- Selected options carry the accent line and a filled mark, never colour alone.
+- The answer bar stays at the panel's foot: exact text, a free reply field, one primary button.
+  Words that go as they are written are not repeated above their field.
+- The only answering button of a message moves into the bar. Several stay in place and wrap where
+  the row is narrow. The bar shows what the one under the pointer or the focus would send under
+  its own label, because the primary button and ⌘Enter still send the words alone.
+- What is missing is said in the words of the sender's failed check.
+- Skipping a question with a draft is named "쓴 답을 버리고 넘기기".
+- A sender's label is shown alone only when it is the name an answer goes to; otherwise it is
+  quoted beside that name.
+- The person can always send only words ("글만 보내기"), also while a choice is missing.
+- An answer that nobody touched says "보낸 쪽이 미리 채운 값 그대로입니다".
+- A notice with words in the field becomes an answer; E does nothing then.
+- Accept and Reject keep their icon and word; Reject opens a reason field in place.
+
+## Responsive & Accessibility
+
+Window from 860 × 560; below 1000 wide the list narrows to 260 and the margins shrink; pairs stay side by side.
+Text contrast at least 4.5:1, focus ring 2 px accent, targets at least 26 px. The list is one Tab
+stop with J / K inside, and what the keyboard reaches scrolls into view. Every drag has
+buttons or keys that do the same. Reduce Motion stops the alternating picture view.
+
+## Performance & Formatting
+
+Opening a message is instant; pictures fill a reserved frame. Times are relative under one
+week, then the date.
+
+## Do / Don't
+
+- The sender and machine are always drawn by the app, outside the agent's parts.
+- The exact text is visible before it is sent, and so are the values that go with a choice.
+- Pictures are never loaded from the network by themselves; a link shows its address first.
+- Colour never carries a state alone.
+
+## Decision Log & Open Questions
+
+- 2026-12-23: components must be very varied, with Discord Components V2 as the floor.
+- 2026-12-23: comparisons carry pictures.
+- 2026-12-23: the look follows Linear's inbox. There is no Done group, which would only grow; past
+  mail has its own view.
+- 2026-12-23: past mail is grouped by session and kept 30 days, notices of a session are merged, and
+  only questions and reviews raise a notification.
+- 2026-12-23: the inbox, answering and the basic parts come first. Past mail, search, answered
+  messages as sent and merged notices are next, and then the own parts.
+- Open: the light theme's values.
+- Open: pictures from a remote machine need attachments in pager.
+- Open: signed approval waits for pager 0.10.
+
+Decided for you
+- Mail that needs an answer comes first; notices sit below it.
+- Sending has no undo; the exact text is shown above the button instead.
+- After an answer the next message that needs one opens by itself.
+- The app keeps its own record of sent answers.
+- Video and audio appear as a file row.

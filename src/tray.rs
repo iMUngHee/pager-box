@@ -53,9 +53,10 @@ impl Tray {
         Ok((Self { icon }, receiver))
     }
 
-    pub fn set_unread(&self, unread: usize) {
+    /// Shows how many mails wait for an answer.
+    pub fn set_waiting(&self, waiting: usize) {
         self.icon
-            .set_title((unread > 0).then(|| unread.to_string()));
+            .set_title((waiting > 0).then(|| waiting.to_string()));
     }
 }
 
