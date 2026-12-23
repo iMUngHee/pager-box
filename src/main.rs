@@ -1,49 +1,28 @@
 //! pager-box: a macOS menu bar inbox for pager.
 
-mod answer_bar;
-#[expect(dead_code, reason = "signs approvals once pager can verify them")]
-mod approval;
-mod art;
-mod browse;
-mod color_input;
-mod day_input;
-mod files;
-mod icon;
-mod inbox;
-mod input_view;
-mod mail;
+mod app;
+mod domain;
 mod media;
-mod message_view;
-mod month;
-mod notify;
-mod outbox;
-mod pager;
-mod parts;
-mod past;
-mod popup;
-mod rank;
-mod record;
-mod reveal;
-mod rich_text;
-mod stack;
-mod surface;
-mod surface_view;
-mod theme;
-mod tray;
-mod triage;
-mod values;
+mod shell;
+mod store;
+mod ui;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::*;
-use inbox::{Files, Inbox};
-use mail::MailWindow;
-use pager::{Origin, Pager};
-use theme::Resize;
-use tray::{Tray, TrayCommand};
-use triage::Kind;
+
+use app::inbox::{Files, Inbox};
+use domain::message::Origin;
+use domain::triage::Kind;
+use shell::notify;
+use shell::tray::{Tray, TrayCommand};
+use store::pager::Pager;
+use store::text_size;
+use ui::shared::art;
+use ui::shared::theme::{self, Resize};
+use ui::window::mail::{self, MailWindow};
 
 const APP_ID: &str = "io.github.imunghee.pager-box";
 
@@ -241,9 +220,12 @@ fn set_menu(cx: &mut App) {
 /// Restores the size of the text and lets the person change it.
 fn follow_text_size(home: &Path, cx: &mut App) {
     let file = home.join(FOLDER).join("text-size");
-    theme::restore_text_size(&file, cx);
+    // No file means that nobody changed it.
+    if let Some(size) = text_size::read(&file) {
+        theme::set_text_size(size, cx);
+    }
     let resize = move |by: Resize, cx: &mut App| {
-        if let Err(error) = theme::resize_text(by, &file, cx) {
+        if let Err(error) = text_size::write(&file, theme::resize_text(by, cx)) {
             eprintln!("pager-box: {error:#}");
         }
     };
