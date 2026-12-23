@@ -2,10 +2,17 @@
 
 mod approval;
 mod composer;
+mod mail;
+mod media;
+mod pager;
+mod surface;
+mod surface_view;
 mod tray;
 
 use composer::Composer;
 use gpui_kit::*;
+use mail::MailWindow;
+use pager::Pager;
 use tray::{Tray, TrayCommand};
 
 const APP_ID: &str = "io.github.imunghee.pager-box";
@@ -84,7 +91,7 @@ fn show_window(status: Option<&'static str>, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(520.), px(480.)),
+            size(px(760.), px(780.)),
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
@@ -94,11 +101,11 @@ fn show_window(status: Option<&'static str>, cx: &mut App) {
         ..Default::default()
     };
     let opening = gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Composer::new(window, cx))
+        cx.new(|cx| MailWindow::new(Pager::from_env(), window, cx))
     });
     cx.spawn(async move |cx| match opening.await {
         Ok((handle, view)) => cx.update(|cx| {
-            cx.global_mut::<Shell>().window = Some((handle, view.downgrade()));
+            cx.global_mut::<Shell>().window = Some((handle, view.read(cx).composer()));
             set_status(status, cx);
         }),
         Err(error) => eprintln!("pager-box: cannot open the window: {error:#}"),
