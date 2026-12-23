@@ -63,14 +63,18 @@ account:
   pager.
 - `*.damaged.*`: the original of a file that could not be read. That of a record is deleted
   after 30 days; that of an outbox stays until you delete it.
+- `text-size`: the size of the text, when you changed it.
 
 Set `PAGER_BOX_SESSION` to use another inbox, for example in tests.
 
 ## Development
 
+[ARCHITECTURE.md](ARCHITECTURE.md) explains the structure and
+[CONVENTIONS.md](CONVENTIONS.md) the rules. In a new clone, turn on the checks before each push:
+
 ```sh
-cargo clippy --all-targets
-cargo nextest run
+git config core.hooksPath .githooks
+scripts/check.sh
 ```
 
 `cargo run --features driver` with `GPUI_KIT_DRIVER=stdin` lets a script operate a

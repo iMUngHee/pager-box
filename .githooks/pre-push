@@ -1,0 +1,20 @@
+#!/bin/bash
+# Turned on in a clone with: git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+# A push that only deletes branches has nothing to check.
+while read -r _ local_id _; do
+  case "$local_id" in *[!0]*) ;; *) continue ;; esac
+  needed=yes
+  if [ "$(git rev-parse "$local_id^{commit}")" != "$(git rev-parse HEAD)" ]; then
+    echo "pre-push: the checks run on the commit that is checked out; check out what you push" >&2
+    exit 1
+  fi
+done
+[ "${needed-}" = yes ] || exit 0
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "pre-push: the checks run on the files as they are, and some are not committed" >&2
+fi
+exec scripts/check.sh </dev/null

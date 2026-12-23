@@ -311,7 +311,7 @@ week, then the date.
   that would go and sending has no undo.
 - 2026-12-24: text is larger than in the reference and can be resized, because the owner found it
   too small. Popups open below, above or beside their field, whichever leaves it in view.
-- Open: signed approval waits for pager 0.10.
+- Open: signed approval waits until pager can verify a signature.
 
 Decided for you
 - Mail that needs an answer comes first; notices sit below it.

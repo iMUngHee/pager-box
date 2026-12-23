@@ -29,6 +29,9 @@ driver = ["gpui-kit/driver"]
 
 [dev-dependencies]
 gpui-kit = { version = "1.1", features = ["test-support"] }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "visit-mut"] }
 tempfile = "3.27.0"
 
 [lints.rust]
@@ -37,4 +40,11 @@ unused_lifetimes = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
 undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
