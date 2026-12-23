@@ -20,6 +20,7 @@ pub const INK: u32 = 0xf2f3f5;
 pub const MUTED: u32 = 0x8f959e;
 pub const ACCENT: u32 = 0x5e6ad2;
 pub const ACCENT_INK: u32 = 0xa3acf5;
+pub const GOOD: u32 = 0x5fc992;
 pub const WARNING: u32 = 0xe5b567;
 pub const BAD: u32 = 0xf28b82;
 
@@ -68,7 +69,7 @@ pub fn apply(cx: &mut App) {
             &mut [&mut colors.border, &mut colors.table_row_border],
             LINE,
         );
-        paint(&mut [&mut colors.input], EDGE);
+        paint(&mut [&mut colors.input, &mut colors.switch], EDGE);
         paint(&mut [&mut colors.muted, &mut colors.secondary], FIELD);
         paint(&mut [&mut colors.popover], BLOCK);
         paint(
@@ -81,6 +82,7 @@ pub fn apply(cx: &mut App) {
                 &mut colors.button_primary,
                 &mut colors.primary_active,
                 &mut colors.button_primary_active,
+                &mut colors.slider_bar,
             ],
             ACCENT,
         );
@@ -92,6 +94,8 @@ pub fn apply(cx: &mut App) {
             &mut [
                 &mut colors.primary_foreground,
                 &mut colors.button_primary_foreground,
+                &mut colors.slider_thumb,
+                &mut colors.switch_thumb,
             ],
             0xffffff,
         );
@@ -152,8 +156,8 @@ fn initials(name: &str) -> String {
 mod tests {
     // Not `super::*`: it would bring in GPUI's `test`, shadowing the built-in one.
     use super::{
-        ACCENT, ACCENT_INK, AVATARS, BAD, BLOCK, EDGE, FIELD, INK, MUTED, PANEL, SELECTED, WARNING,
-        WINDOW, initials,
+        ACCENT, ACCENT_INK, AVATARS, BAD, BLOCK, EDGE, FIELD, GOOD, INK, MUTED, PANEL, SELECTED,
+        WARNING, WINDOW, initials,
     };
 
     fn luminance(color: u32) -> f64 {
@@ -176,7 +180,7 @@ mod tests {
     #[test]
     fn text_and_control_edges_can_be_told_from_what_is_behind_them() {
         for behind in [WINDOW, PANEL, BLOCK, FIELD, SELECTED] {
-            for ink in [INK, MUTED, ACCENT_INK, WARNING, BAD] {
+            for ink in [INK, MUTED, ACCENT_INK, GOOD, WARNING, BAD] {
                 assert!(contrast(ink, behind) >= 4.5, "{ink:06x} on {behind:06x}");
             }
         }

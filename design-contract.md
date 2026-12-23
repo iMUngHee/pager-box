@@ -127,11 +127,20 @@ J4 — Compare pictures
 1. Open → both pictures side by side. 2. Switch to wipe or alternate → same place, same scale.
 3. Turn on pins, click a place, write → the note is numbered and joins the answer.
 
-J5 — A part the app cannot draw
-1. The part's place says it cannot be shown, the bar warns that it cannot be changed, and the
-   text answer still works.
-2. A surface that fails to parse → the message text, the reason to pass on, and a plain reply
-   field.
+J5 — A message the app cannot draw
+1. A surface with an unknown part or a missing child fails to parse as a whole → the message
+   text, the reason to pass on, and a plain reply field.
+
+J8 — Fill in a form
+1. Tab reaches each input; Space or Enter opens a menu, a calendar or a dialog, and the focus
+   goes into it. A dialog starts in its first input.
+2. In a calendar the arrows move the chosen day and Page Up / Down the month. Enter goes on to the
+   time, or closes it when no time is asked.
+3. Esc closes only the topmost thing: menu or calendar, then dialog, then the field is left.
+4. A value outside the sender's limits → the bar names the limits and nothing is sent.
+5. What is missing lies in a fold, a tab or a dialog → pressing the hint opens it there.
+6. ⌘Enter closes an open dialog; the next one sends the values as shown.
+7. Past mail shows them as text that cannot be changed, with every fold open.
 
 J6 — First run and empty
 1. The app registers "me" at start and every hour. If another session holds the name, the panel
@@ -183,8 +192,8 @@ J7 — Find old mail
 ## Interaction Model
 
 J / K move, Space and Page Down scroll the message (with Shift, and Page Up, back), R or Enter
-in the list starts an answer, ⌘Enter sends, E closes the mail without an answer, Esc
-closes the picture viewer or leaves the field, ⌘W closes the window, ⌘F searches. In past mail and search
+in the list starts an answer, ⌘Enter sends (in a dialog it closes the dialog first), E closes the mail without an answer, Esc
+closes the topmost menu, calendar, dialog or picture, or else leaves the field, ⌘W closes the window, ⌘F searches. In past mail and search
 results J / K move, Enter unfolds a session, and Esc goes back one step. The line that says what an
 answer still needs is a button: it scrolls to that part and marks it. A key
 that is held finishes one message, not the ones after it. New mail never moves the open message
@@ -235,9 +244,18 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 - A sender's label is shown alone only when it is the name an answer goes to; otherwise it is
   quoted beside that name.
 - The person can always send only words ("글만 보내기"), also while a choice is missing.
-- An answer that nobody touched says "보낸 쪽이 미리 채운 값 그대로입니다".
+- An answer that nobody touched says "보낸 쪽이 미리 채운 값 그대로입니다", or "아직 채운 항목이
+  없습니다" when nothing was filled in.
+- Without a sentence of the sender, the answer names each input by its label and its value as the
+  input shows it, and leaves out empty ones. The values for a program go along unchanged.
 - A notice with words in the field becomes an answer. E never throws away an answer that
   could be sent; it says so instead.
+- Nothing chosen looks different from a chosen first value: "아직 고르지 않음" beside a slider or
+  stars, an empty number, "날짜 고르기". A time starts at 09:00 once it is asked for, or at the nearest time the sender allows.
+- Sent values are read, not operated: text in a quiet frame, never a faint control.
+- The letters J, K, E and R do nothing while a dialog is open.
+- A dialog closes with 확인, ✕ or Esc, not with a click beside it, and keeps what was entered.
+- An alert carries an icon and a coloured line; its text stays in the text colour.
 - Accept and Reject keep their icon and word; Reject opens a reason field in place.
 
 ## Responsive & Accessibility
@@ -268,7 +286,7 @@ week, then the date.
 - 2026-12-23: past mail is grouped by session and kept 30 days, notices of a session are merged, and
   only questions and reviews raise a notification.
 - 2026-12-23: the inbox, answering and the basic parts came first, then past mail, search,
-  answered messages as sent and merged notices. The own parts are next.
+  answered messages as sent and merged notices.
 - 2026-12-23: the app is in the Dock and the app switcher while its window is open, and only in the
   menu bar otherwise.
 - 2026-12-23: a session with one past mail shows that mail as its row, without a step to unfold.
@@ -278,8 +296,17 @@ week, then the date.
 - 2026-12-23: E passes over a question too. Past mail can bring it back, and a key that did nothing
   looked broken.
 - 2026-12-23: a damaged file is news to close, not a failure that takes the panel.
+- 2026-12-23: the app has its own A2UI catalog, `catalog/parts.json`, which extends the basic one.
+  Switch, Number, Rating, Rank, ColorPicker, Alert and Collapsible are in it. Picture compare with
+  pins, diffs, tables, charts and progress come next.
+- 2026-12-23: the date field and the stars are drawn by the app. The library's calendar cannot be
+  reached with the keyboard, and its focus mark covers the star.
 - Open: the light theme's values.
 - Open: pictures from a remote machine need attachments in pager.
+- 2026-12-23: the colour field is drawn by the app. The library's picker offers transparency, which
+  `#rrggbb` cannot say, and does not mark the colour that has the keyboard.
+- 2026-12-23: ⌘Enter in a dialog closes it instead of sending, because the dialog hides the text
+  that would go and sending has no undo.
 - Open: signed approval waits for pager 0.10.
 
 Decided for you

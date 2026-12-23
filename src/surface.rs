@@ -3,6 +3,7 @@
 //! A body carries its text as usual, and may add one fenced `a2ui` block. The
 //! block is data. It names components this app draws, and runs nothing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,8 @@ use a2ui_runtime::{
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
+
+use crate::{parts, values};
 
 const FENCE: &str = "```a2ui";
 
@@ -25,17 +28,11 @@ const MAX_NODES: usize = 2_000;
 pub struct Choice {
     /// The answer for a person or an agent reading the mail.
     pub text: String,
-    /// The A2UI message for a program.
-    message: Value,
-}
-
-impl Choice {
     /// What the message for a program says, when the text does not say it
     /// already. The sender writes both, and they can differ.
-    pub fn data(&self) -> Option<String> {
-        let data = described(&self.message["action"]);
-        (data != self.text).then_some(data)
-    }
+    pub data: Option<String>,
+    /// The A2UI message for a program.
+    message: Value,
 }
 
 /// The mail that answers with `choice`, with the person's own `words`, or with
@@ -94,14 +91,23 @@ impl Surface {
     /// Reads the messages of an `a2ui` block: one, or an array of them, that
     /// create one surface.
     pub fn parse(block: &str) -> Result<Self> {
-        let messages = match serde_json::from_str(block).context("JSON이 아닙니다")? {
+        let mut messages = match serde_json::from_str(block).context("JSON이 아닙니다")? {
             Value::Array(messages) => messages,
             message => vec![message],
         };
+        messages.iter_mut().for_each(values::complete_limits);
         let mut catalogs = CatalogSet::new();
-        catalogs.insert(a2ui_catalog_basic::fresh_catalog()?)?;
+        let is_named = |message: &Value| message["createSurface"]["catalogId"] == parts::CATALOG_ID;
+        // Compiling a catalog takes many times longer than reading a message.
         let mut functions = FunctionRegistry::new();
         a2ui_catalog_basic::functions(&mut functions, BasicOptions::default())?;
+        catalogs.insert(if messages.iter().any(is_named) {
+            let catalog = parts::catalog()?;
+            parts::bind_functions(&catalog, &mut functions)?;
+            catalog
+        } else {
+            a2ui_catalog_basic::fresh_catalog()?
+        })?;
         let mut processor = MessageProcessor::new(catalogs, Arc::new(SystemClock))
             .with_nodes(true)
             .with_functions(functions)
@@ -116,11 +122,24 @@ impl Surface {
         if processor.root(&id).is_none() {
             bail!("화면에 root가 없습니다");
         }
-        Ok(Self {
+        let mut surface = Self {
             processor,
             id,
             touched: false,
-        })
+        };
+        surface.settle();
+        Ok(surface)
+    }
+
+    /// Writes what the inputs show where the data holds something they cannot
+    /// show, so that an answer never holds more than the person sees.
+    fn settle(&mut self) {
+        let shown = self.nodes().into_iter();
+        let shown = shown.filter_map(|node| Some((node.id, values::settled(node)?)));
+        for (input, value) in shown.collect::<Vec<_>>() {
+            // A value that is written out in the message cannot be changed.
+            let _ = self.processor.write(&self.id, input, "value", value);
+        }
     }
 
     pub fn root(&self) -> Option<NodeId> {
@@ -133,8 +152,13 @@ impl Surface {
 
     /// Every node on the surface, parents first.
     pub fn nodes(&self) -> Vec<&Node> {
+        self.root().map_or(Vec::new(), |root| self.below(root))
+    }
+
+    /// `node` and every node inside it, parents first.
+    pub fn below(&self, node: NodeId) -> Vec<&Node> {
         let mut nodes = Vec::new();
-        let mut next: Vec<NodeId> = self.root().into_iter().collect();
+        let mut next = vec![node];
         while let Some(id) = next.pop() {
             if let Some(node) = self.node(id) {
                 nodes.push(node);
@@ -168,6 +192,15 @@ impl Surface {
         data.get(&Pointer::root()).cloned()
     }
 
+    /// What the data holds at `path`, seen from `node`.
+    pub fn read(&self, path: &str, node: &Node) -> Option<&Value> {
+        if path.is_empty() {
+            return None;
+        }
+        let path = Pointer::parse(&absolute(path, node)).ok()?;
+        self.processor.surface(&self.id)?.data_model().get(&path)
+    }
+
     /// Puts back what [`Self::data`] returned.
     pub fn restore(&mut self, data: &Value) -> Result<()> {
         let update = json!([{"version": "1.0",
@@ -179,6 +212,9 @@ impl Surface {
     /// The input that `button` waits for: the one a failed check reads, or
     /// else the first empty one.
     pub fn awaited(&self, button: NodeId) -> Option<NodeId> {
+        if let Some((input, _)) = self.refused(button) {
+            return Some(input);
+        }
         let button = self.node(button).filter(|node| is_blocked(node))?;
         let failed = &button.validation.as_ref()?.errors;
         let sent = self.processor.surface(&self.id)?;
@@ -194,13 +230,7 @@ impl Surface {
         let inputs = || nodes.iter().filter(|node| is_input(node));
         let read = |node: &&&Node| {
             let path = written_to(node).map(ToString::to_string);
-            // A path without a slash is relative to the button's own data.
-            path.is_some_and(|path| {
-                paths.iter().any(|read| match read.strip_prefix('/') {
-                    Some(_) => path == *read,
-                    None => path == format!("{}/{read}", button.data_path).replace("//", "/"),
-                })
-            })
+            path.is_some_and(|path| paths.iter().any(|read| path == absolute(read, button)))
         };
         let named = inputs().find(read);
         named
@@ -208,18 +238,35 @@ impl Surface {
             .map(|node| node.id)
     }
 
+    /// The input whose value keeps `button` from answering, and why: the
+    /// answer would hold it, and it is outside the sender's limits.
+    pub fn refused(&self, button: NodeId) -> Option<(NodeId, String)> {
+        let button = self.node(button)?;
+        let sent = self.processor.surface(&self.id)?;
+        let action = sent.component(&button.component_id)?.get("action")?;
+        let mut paths = Vec::new();
+        collect_paths(action, &mut paths);
+        let paths: Vec<String> = paths.iter().map(|path| absolute(path, button)).collect();
+        let action = action.to_string();
+        let holds = |input: &Node| {
+            let Some(path) = written_to(input).map(ToString::to_string) else {
+                return false;
+            };
+            let relative = path.strip_prefix(&absolute("", button)).unwrap_or(&path);
+            paths.iter().any(|read| is_within(&path, read))
+                || is_quoted(&action, &path)
+                || is_quoted(&action, relative)
+        };
+        let nodes = self.nodes().into_iter();
+        nodes.filter(|node| is_input(node)).find_map(|input| {
+            let why = values::refusal(input).filter(|_| holds(input))?;
+            Some((input.id, format!("{}: {why}", text(input, "label"))))
+        })
+    }
+
     /// Whether `below` is `node` or lies inside it.
     pub fn contains(&self, node: NodeId, below: NodeId) -> bool {
-        let mut next = vec![node];
-        while let Some(id) = next.pop() {
-            if id == below {
-                return true;
-            }
-            for (_, prop) in self.node(id).into_iter().flat_map(|node| &node.props) {
-                collect_children(prop, &mut next);
-            }
-        }
-        false
+        self.below(node).iter().any(|node| node.id == below)
     }
 
     /// Every text on the surface, for finding the message.
@@ -229,7 +276,7 @@ impl Surface {
             let options = entries(node, "options")
                 .into_iter()
                 .map(|option| field_text(option, "label"));
-            [text(node, "text"), text(node, "label")]
+            [text(node, "title"), text(node, "text"), text(node, "label")]
                 .into_iter()
                 .chain(options)
         });
@@ -250,15 +297,14 @@ impl Surface {
         self.nodes().into_iter().any(is_input)
     }
 
-    /// Whether the message has a part this app does not draw.
-    pub fn has_undrawn(&self) -> bool {
-        self.nodes()
-            .iter()
-            .any(|node| kind(node).is_none_or(|kind| undrawn(kind).is_some()))
+    /// Whether every input is still empty.
+    pub fn is_blank(&self) -> bool {
+        let mut inputs = self.nodes().into_iter().filter(|node| is_input(node));
+        inputs.all(values::is_blank)
     }
 
     /// The buttons whose press is an answer. A button can also run a function,
-    /// such as opening a link.
+    /// such as opening a link, or open the dialog it is the trigger of.
     pub fn answering_buttons(&self) -> Vec<NodeId> {
         let answers = |node: &&Node| {
             kind(node) == Some("Button")
@@ -268,10 +314,13 @@ impl Surface {
                 )
         };
         let nodes = self.nodes();
+        let triggers = nodes.iter().filter_map(|node| child(node, "trigger"));
+        let triggers: Vec<NodeId> = triggers.collect();
         nodes
             .iter()
             .filter(|node| answers(node))
             .map(|node| node.id)
+            .filter(|id| !triggers.iter().any(|trigger| self.contains(*trigger, *id)))
             .collect()
     }
 
@@ -299,11 +348,15 @@ impl Surface {
                     .unwrap_or("아직 채우지 않은 항목이 있습니다")
             );
         }
+        if let Some((_, why)) = self.refused(node.id) {
+            bail!("{why}");
+        }
         let Some(Prop::Action(action)) = node.prop("action") else {
             bail!("버튼에 동작이 없습니다");
         };
         let (component, action) = (node.component_id.clone(), action.clone());
         let scope = ActionScope::new(node.data_path.clone(), None);
+        let said = self.said(node);
         let outcome = self
             .processor
             .gesture(&self.id, &component, &action, scope)?;
@@ -316,26 +369,58 @@ impl Surface {
             .map(|message| message.to_json())
             .find(|message| message.get("action").is_some())
             .context("답장을 보내는 버튼이 아닙니다")?;
-        Ok(choice(sent))
+        Ok(choice(sent, &said))
+    }
+
+    /// The names and the words of the inputs whose values the answer of
+    /// `button` holds, by their names in the answer.
+    fn said(&self, button: &Node) -> Said {
+        let sent = self.processor.surface(&self.id);
+        let action = sent.and_then(|sent| sent.component(&button.component_id)?.get("action"));
+        let held = action.and_then(|action| action["event"]["context"].as_object());
+        let inputs = self.nodes().into_iter().filter(|node| is_input(node));
+        let inputs = inputs.filter_map(|input| Some((written_to(input)?.to_string(), input)));
+        let inputs: Vec<(String, &Node)> = inputs.collect();
+        let held = held.into_iter().flatten();
+        let said = held.filter_map(|(name, value)| {
+            let path = absolute(value.get("@path")?.as_str()?, button);
+            let (_, input) = inputs.iter().find(|(written, _)| *written == path)?;
+            let label = text(input, "label").trim();
+            let label = if label.is_empty() { name } else { label };
+            Some((name.clone(), (label.to_owned(), values::words(input))))
+        });
+        said.collect()
     }
 }
 
+/// The label and the words of an input, by the name of its value in an answer.
+type Said = HashMap<String, (String, String)>;
+
 /// Puts the action in `message` into words.
-fn choice(message: Value) -> Choice {
+fn choice(message: Value, said: &Said) -> Choice {
     let action = &message["action"];
     let text = match action["userMessage"].as_str() {
         Some(text) if !text.trim().is_empty() => text.trim().to_owned(),
-        _ => described(action),
+        _ => described(action, said),
     };
-    Choice { text, message }
+    let data = Some(described(action, said)).filter(|data| *data != text);
+    Choice {
+        text,
+        data,
+        message,
+    }
 }
 
-/// The name and the values of `action`.
-fn described(action: &Value) -> String {
+/// The name and the values of `action`, as its inputs show them. An empty
+/// input is left out.
+fn described(action: &Value, said: &Said) -> String {
     let context = action["context"].as_object().into_iter().flatten();
-    let values: Vec<String> = context
-        .map(|(key, value)| format!("{key}: {}", plain(value)))
-        .collect();
+    let values = context.filter_map(|(key, value)| match said.get(key) {
+        Some((_, words)) if words.is_empty() => None,
+        Some((label, words)) => Some(format!("{label}: {words}")),
+        None => Some(format!("{key}: {}", plain(value))),
+    });
+    let values: Vec<String> = values.collect();
     let name = action["name"].as_str().unwrap_or_default();
     format!("[{name}] {}", values.join(", ")).trim().to_owned()
 }
@@ -377,12 +462,55 @@ fn collect_paths(condition: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn is_input(node: &Node) -> bool {
-    matches!(kind(node), Some("TextField" | "ChoicePicker" | "CheckBox"))
+/// `path` from the root of the data. Without a slash it starts at the data of
+/// `node`.
+fn absolute(path: &str, node: &Node) -> String {
+    match path.strip_prefix('/') {
+        Some(_) => path.to_owned(),
+        None => format!("{}/{path}", node.data_path).replace("//", "/"),
+    }
 }
 
-/// Whether the input `node` holds nothing yet.
+/// Whether what `read` names includes `path`.
+fn is_within(path: &str, read: &str) -> bool {
+    let rest = path.strip_prefix(read.trim_end_matches('/'));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether a sentence in `action` quotes the value at `path`, as in `${/name}`.
+fn is_quoted(action: &str, path: &str) -> bool {
+    let goes_on = |rest: &str| {
+        let next = rest.chars().next();
+        next.is_some_and(|next| next.is_alphanumeric() || "_-".contains(next))
+    };
+    let mut quotes = action.split("${").skip(1);
+    quotes.any(|quote| quote.strip_prefix(path).is_some_and(|rest| !goes_on(rest)))
+}
+
+pub fn is_input(node: &Node) -> bool {
+    matches!(
+        kind(node),
+        Some(
+            "TextField"
+                | "ChoicePicker"
+                | "CheckBox"
+                | "Slider"
+                | "DateTimeInput"
+                | "Switch"
+                | "Rating"
+                | "Number"
+                | "Rank"
+                | "ColorPicker"
+        )
+    )
+}
+
+/// Whether the input `node` holds nothing yet. A switch that is off is an
+/// answer.
 fn is_empty(node: &Node) -> bool {
+    if kind(node) == Some("Switch") {
+        return false;
+    }
     match value(node, "value") {
         Some(Value::String(text)) => text.trim().is_empty(),
         Some(Value::Array(items)) => items.is_empty(),
@@ -426,19 +554,11 @@ pub fn kind(node: &Node) -> Option<&str> {
     }
 }
 
-/// The name of a component of the catalog that this app does not draw.
-pub fn undrawn(kind: &str) -> Option<&str> {
-    match kind {
-        "Text" | "Column" | "Row" | "Card" | "Divider" | "Tabs" | "Image" | "ChoicePicker"
-        | "CheckBox" | "TextField" | "Button" => None,
-        "Slider" => Some("슬라이더"),
-        "DateTimeInput" => Some("날짜와 시간 입력"),
-        "List" => Some("목록"),
-        "Modal" => Some("대화 상자"),
-        "Icon" => Some("아이콘"),
-        "Video" => Some("동영상"),
-        "AudioPlayer" => Some("소리"),
-        other => Some(other),
+/// The one child in property `name`.
+pub fn child(node: &Node, name: &str) -> Option<NodeId> {
+    match node.prop(name) {
+        Some(Prop::Node(child)) => Some(*child),
+        _ => None,
     }
 }
 
@@ -532,10 +652,13 @@ pub mod tests {
     use super::*;
 
     pub const COMPARE: &str = include_str!("../examples/compare.json");
+    /// Holds every input and every part that opens.
+    pub const PARTS: &str = include_str!("../examples/parts.json");
 
     pub fn chosen(text: &str) -> Choice {
         Choice {
             text: text.into(),
+            data: Some("[test]".into()),
             message: json!({"action": {"name": "test"}}),
         }
     }
@@ -692,11 +815,11 @@ pub mod tests {
     #[test]
     fn describes_an_action_that_has_no_message() {
         let sent = json!({"action": {"name": "go", "context": {"to": ["a", "b"], "n": 2}}});
-        let sent = choice(sent);
+        let sent = choice(sent, &Said::new());
         assert_eq!(sent.text, "[go] to: a, b, n: 2");
-        assert_eq!(sent.data(), None, "the text says it");
+        assert_eq!(sent.data, None, "the text says it");
         let blank = json!({"action": {"name": "go", "userMessage": " "}});
-        assert_eq!(choice(blank).text, "[go]");
+        assert_eq!(choice(blank, &Said::new()).text, "[go]");
     }
 
     #[test]
@@ -704,9 +827,54 @@ pub mod tests {
         let sent = json!({"action":
             {"name": "deploy", "userMessage": "아니요", "context": {"approve": true}}});
         assert_eq!(
-            choice(sent).data().as_deref(),
+            choice(sent, &Said::new()).data.as_deref(),
             Some("[deploy] approve: true")
         );
+    }
+
+    #[test]
+    fn an_answer_names_the_inputs_as_the_person_sees_them() {
+        let bound = |path: &str| json!({ "@path": path });
+        let block = json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": crate::parts::CATALOG_ID,
+            "dataModel": {"how": ["steps"], "undo": true, "why": ""},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["how", "undo", "why", "go"]},
+                {"id": "how", "component": "ChoicePicker", "label": "방법", "value": bound("/how"),
+                    "options": [{"label": "단계로", "value": "steps"}]},
+                {"id": "undo", "component": "Switch", "label": "되돌리기", "value": bound("/undo")},
+                {"id": "why", "component": "TextField", "label": "이유", "value": bound("/why")},
+                {"id": "go", "component": "Button", "child": "word", "action": {"event":
+                    {"name": "plan", "context": {"how": bound("/how"), "undo": bound("/undo"),
+                        "why": bound("/why"), "n": 2}}}},
+                {"id": "word", "component": "Text", "text": "보내기"}]}});
+        let mut surface = Surface::parse(&block.to_string()).unwrap();
+        let choice = surface.choice(find(&surface, "go")).unwrap();
+        for part in ["[plan] ", "방법: 단계로", "되돌리기: 켬", "n: 2"] {
+            assert!(choice.text.contains(part), "{}", choice.text);
+        }
+        assert!(!choice.text.contains("이유"), "{}", choice.text);
+        assert_eq!(choice.data, None);
+        let action = action(&answer(Some(&choice), ""));
+        assert_eq!(action["context"]["how"], json!(["steps"]), "for a program");
+        assert_eq!(action["context"]["why"], "");
+    }
+
+    #[test]
+    fn a_form_is_blank_until_something_is_in_it() {
+        let form = |held: Value| {
+            let block = json!({"version": "1.0", "createSurface": {
+                "surfaceId": "s", "catalogId": crate::parts::CATALOG_ID, "dataModel": held,
+                "components": [
+                    {"id": "root", "component": "Column", "children": ["on", "why"]},
+                    {"id": "on", "component": "Switch", "label": "켜기", "value": {"@path": "/on"}},
+                    {"id": "why", "component": "TextField", "label": "이유",
+                        "value": {"@path": "/why"}}]}});
+            Surface::parse(&block.to_string()).unwrap()
+        };
+        assert!(form(json!({"on": false, "why": ""})).is_blank());
+        assert!(!form(json!({"on": true, "why": ""})).is_blank());
+        assert!(!form(json!({"on": false, "why": "늦음"})).is_blank());
     }
 
     #[test]
@@ -782,16 +950,139 @@ pub mod tests {
     }
 
     #[test]
-    fn tells_when_a_part_is_not_drawn() {
-        assert!(!Surface::parse(COMPARE).unwrap().has_undrawn());
+    fn the_parts_to_copy_from_the_guide_are_read() {
+        let guide = include_str!("../docs/sending-mail.md");
+        let (_, parts) = guide.split_once("```json\n").unwrap();
+        let (parts, _) = parts.split_once("```").unwrap();
+        let mut parts: Vec<Value> = serde_json::from_str(parts).unwrap();
+        let shown: Vec<&str> = parts
+            .iter()
+            .filter_map(|part| part["id"].as_str())
+            .filter(|id| !["note", "why", "ask", "ask_text"].contains(id))
+            .collect();
+        let root = json!({"id": "root", "component": "Column", "children": shown});
+        parts.push(root);
         let block = json!({"version": "1.0", "createSurface": {
-            "surfaceId": "s", "catalogId": a2ui_catalog_basic::CATALOG_ID,
-            "components": [
-                {"id": "root", "component": "Column", "children": ["text", "slider"]},
-                {"id": "text", "component": "Text", "text": "세기"},
-                {"id": "slider", "component": "Slider", "value": 3, "min": 0, "max": 9}]}});
+            "surfaceId": "s", "catalogId": crate::parts::CATALOG_ID, "components": parts}});
         let surface = Surface::parse(&block.to_string()).unwrap();
-        assert!(surface.has_undrawn() && !surface.has_inputs());
+        assert_eq!(surface.nodes().len(), parts.len());
+        assert!(guide.contains(crate::parts::CATALOG_ID));
+    }
+
+    #[test]
+    fn an_order_left_alone_is_sent_as_it_is_shown() {
+        let surface = Surface::parse(PARTS).unwrap();
+        let data = surface.data().unwrap();
+        assert_eq!(data["order"], json!(["slow", "login", "image"]));
+        assert!(!surface.is_touched());
+    }
+
+    #[test]
+    fn what_opens_a_dialog_is_not_an_answer() {
+        let surface = Surface::parse(PARTS).unwrap();
+        assert_eq!(surface.answering_buttons(), [find(&surface, "send")]);
+    }
+
+    #[test]
+    fn an_answer_does_not_carry_a_value_outside_the_limits() {
+        let mut surface = Surface::parse(PARTS).unwrap();
+        let (kind, limit) = (find(&surface, "kind"), find(&surface, "limit"));
+        let send = find(&surface, "send");
+        surface.enter(kind, json!(["all"])).unwrap();
+        surface.enter(limit, json!(51)).unwrap();
+        assert_eq!(surface.awaited(send), Some(limit));
+        let why = surface.choice(send).unwrap_err().to_string();
+        assert_eq!(why, "허용할 오류: 0부터 50까지 넣을 수 있습니다");
+        surface.enter(limit, json!(50)).unwrap();
+        assert_eq!(surface.awaited(send), None);
+        let sent = surface.choice(send).unwrap();
+        assert_eq!(sent.text, "배포 방식 all, 처음 트래픽 10%, 허용 오류 50건");
+    }
+
+    #[test]
+    fn only_a_button_that_sends_the_value_waits_for_it() {
+        let refuses = |action: Value| {
+            let block = json!({"version": "1.0", "createSurface": {
+                "surfaceId": "s", "catalogId": parts::CATALOG_ID,
+                "dataModel": {"form": {"age": 200, "ages": 1}},
+                "components": [
+                    {"id": "root", "component": "Column", "children": ["age", "go"]},
+                    {"id": "age", "component": "Number", "label": "나이", "max": 150,
+                        "value": {"@path": "/form/age"}},
+                    {"id": "text", "component": "Text", "text": "가기"},
+                    {"id": "go", "component": "Button", "child": "text",
+                        "action": {"event": action}}]}});
+            let surface = Surface::parse(&block.to_string()).unwrap();
+            surface.refused(find(&surface, "go")).is_some()
+        };
+        let holds = |path: &str| json!({"name": "go", "context": {"v": {"@path": path}}});
+        let says = |text: &str| {
+            json!({"name": "go", "userMessage":
+                {"@call": "formatString", "args": {"value": text}}})
+        };
+        for action in [
+            holds("/form/age"),
+            holds("/form"),
+            holds("/"),
+            holds("form/age"),
+            says("나이 ${/form/age}"),
+            says("${form/age}살"),
+        ] {
+            assert!(refuses(action.clone()), "{action}");
+        }
+        for action in [
+            json!({"name": "cancel"}),
+            holds("/form/ages"),
+            holds("/fo"),
+            says("${/form/ages}"),
+            says("나이 /form/age"),
+        ] {
+            assert!(!refuses(action.clone()), "{action}");
+        }
+    }
+
+    #[test]
+    fn an_answer_names_each_value_by_its_own_input() {
+        let bound = |path: &str| json!({ "@path": path });
+        let block = json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": parts::CATALOG_ID,
+            "dataModel": {"age": 30, "name": "가"},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["age", "name", "go"]},
+                {"id": "age", "component": "Number", "label": "나이", "value": bound("/age")},
+                {"id": "name", "component": "TextField", "label": "이름",
+                    "value": bound("/name")},
+                {"id": "text", "component": "Text", "text": "가기"},
+                {"id": "go", "component": "Button", "child": "text", "action": {"event":
+                    {"name": "go", "context": {"a": bound("/age"), "b": bound("/name")}}}}]}});
+        let mut surface = Surface::parse(&block.to_string()).unwrap();
+        let sent = surface.choice(find(&surface, "go")).unwrap();
+        assert_eq!(sent.text, "[go] 나이: 30, 이름: 가");
+    }
+
+    #[test]
+    fn a_switch_that_is_off_is_no_missing_answer() {
+        let surface = |part: &str| {
+            let block = json!({"version": "1.0", "createSurface": {
+                "surfaceId": "s", "catalogId": parts::CATALOG_ID,
+                "dataModel": {"on": false, "name": ""},
+                "components": [
+                    {"id": "root", "component": "Column", "children": ["on", "name", "go"]},
+                    {"id": "on", "component": part, "label": "켜기", "value": {"@path": "/on"}},
+                    {"id": "name", "component": "TextField", "label": "이름",
+                        "value": {"@path": "/name"}},
+                    {"id": "text", "component": "Text", "text": "가기"},
+                    {"id": "go", "component": "Button", "child": "text",
+                        "checks": [{"condition": required("/elsewhere"), "message": "아직"}],
+                        "action": {"event": {"name": "go"}}}]}});
+            Surface::parse(&block.to_string()).unwrap()
+        };
+        let awaited = |surface: Surface| {
+            let part = surface.awaited(find(&surface, "go")).unwrap();
+            surface.node(part).unwrap().component_id.clone()
+        };
+        assert_eq!(awaited(surface("Switch")), "name");
+        assert_eq!(awaited(surface("CheckBox")), "on");
     }
 
     #[test]

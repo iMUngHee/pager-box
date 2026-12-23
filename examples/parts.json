@@ -1,0 +1,415 @@
+[
+  {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "plan",
+      "catalogId": "https://github.com/iMUngHee/pager-box/blob/main/catalog/parts.json",
+      "dataModel": {
+        "kind": [],
+        "areas": ["seoul"],
+        "owner": [],
+        "start": "",
+        "check_at": "",
+        "share": 10,
+        "limit": 5,
+        "trust": null,
+        "rollback": true,
+        "tested": false,
+        "order": null,
+        "color": "#f5a524",
+        "terms": "",
+        "changes": [
+          {
+            "text": "검색 색인을 새로 만듭니다"
+          },
+          {
+            "text": "로그인 유지 시간을 늘립니다"
+          },
+          {
+            "text": "사진 주소를 바꿉니다"
+          }
+        ]
+      },
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": ["notice", "kind", "areas", "owner", "when", "traffic", "checks_box", "order", "look", "more", "send"]
+        },
+        {
+          "id": "notice",
+          "component": "Alert",
+          "variant": "warning",
+          "title": "금요일 배포는 되돌리기 어렵습니다",
+          "text": "주말에는 담당자가 **한 명**뿐입니다."
+        },
+        {
+          "id": "kind",
+          "component": "ChoicePicker",
+          "label": "배포 방식",
+          "displayStyle": "chips",
+          "value": {
+            "@path": "/kind"
+          },
+          "options": [
+            {
+              "label": "한 번에",
+              "value": "all"
+            },
+            {
+              "label": "나눠서",
+              "value": "steps"
+            },
+            {
+              "label": "미루기",
+              "value": "wait"
+            }
+          ]
+        },
+        {
+          "id": "areas",
+          "component": "ChoicePicker",
+          "label": "먼저 켤 지역",
+          "displayStyle": "chips",
+          "variant": "multipleSelection",
+          "value": {
+            "@path": "/areas"
+          },
+          "options": [
+            {
+              "label": "서울",
+              "value": "seoul"
+            },
+            {
+              "label": "도쿄",
+              "value": "tokyo"
+            },
+            {
+              "label": "프랑크푸르트",
+              "value": "frankfurt"
+            },
+            {
+              "label": "오리건",
+              "value": "oregon"
+            }
+          ]
+        },
+        {
+          "id": "owner",
+          "component": "ChoicePicker",
+          "label": "담당 세션",
+          "filterable": true,
+          "value": {
+            "@path": "/owner"
+          },
+          "options": [
+            {
+              "label": "search-api",
+              "value": "search-api"
+            },
+            {
+              "label": "web-front",
+              "value": "web-front"
+            },
+            {
+              "label": "billing",
+              "value": "billing"
+            },
+            {
+              "label": "image-proxy",
+              "value": "image-proxy"
+            },
+            {
+              "label": "docs",
+              "value": "docs"
+            },
+            {
+              "label": "infra",
+              "value": "infra"
+            },
+            {
+              "label": "mobile",
+              "value": "mobile"
+            },
+            {
+              "label": "data-batch",
+              "value": "data-batch"
+            }
+          ]
+        },
+        {
+          "id": "when",
+          "component": "Row",
+          "children": ["day", "hour"]
+        },
+        {
+          "id": "day",
+          "component": "DateTimeInput",
+          "label": "시작",
+          "enableDate": true,
+          "enableTime": true,
+          "value": {
+            "@path": "/start"
+          },
+          "weight": 1
+        },
+        {
+          "id": "hour",
+          "component": "DateTimeInput",
+          "label": "매일 확인할 시각",
+          "enableTime": true,
+          "value": {
+            "@path": "/check_at"
+          },
+          "weight": 1
+        },
+        {
+          "id": "traffic",
+          "component": "Card",
+          "child": "traffic_body"
+        },
+        {
+          "id": "traffic_body",
+          "component": "Column",
+          "children": ["share", "limit", "trust"]
+        },
+        {
+          "id": "share",
+          "component": "Slider",
+          "label": "처음 보낼 트래픽 (%)",
+          "min": 0,
+          "max": 100,
+          "steps": 20,
+          "value": {
+            "@path": "/share"
+          }
+        },
+        {
+          "id": "limit",
+          "component": "Number",
+          "label": "허용할 오류",
+          "min": 0,
+          "max": 50,
+          "step": 5,
+          "unit": "건",
+          "value": {
+            "@path": "/limit"
+          }
+        },
+        {
+          "id": "trust",
+          "component": "Rating",
+          "label": "이 계획의 신뢰도",
+          "value": {
+            "@path": "/trust"
+          }
+        },
+        {
+          "id": "checks_box",
+          "component": "Column",
+          "children": ["alarm", "dry"]
+        },
+        {
+          "id": "alarm",
+          "component": "Switch",
+          "label": "오류가 넘으면 자동으로 되돌리기",
+          "value": {
+            "@path": "/rollback"
+          }
+        },
+        {
+          "id": "dry",
+          "component": "CheckBox",
+          "label": "시험 배포를 봤습니다",
+          "value": {
+            "@path": "/tested"
+          }
+        },
+        {
+          "id": "order",
+          "component": "Rank",
+          "label": "먼저 고칠 순서",
+          "value": {
+            "@path": "/order"
+          },
+          "options": [
+            {
+              "label": "검색이 느림",
+              "value": "slow"
+            },
+            {
+              "label": "로그인 끊김",
+              "value": "login"
+            },
+            {
+              "label": "사진 깨짐",
+              "value": "image"
+            }
+          ]
+        },
+        {
+          "id": "look",
+          "component": "ColorPicker",
+          "label": "알림 띠 색",
+          "swatches": ["#e5484d", "#f5a524", "#30a46c", "#5e6ad2"],
+          "value": {
+            "@path": "/color"
+          }
+        },
+        {
+          "id": "more",
+          "component": "Row",
+          "children": ["changes", "terms"]
+        },
+        {
+          "id": "changes",
+          "component": "Collapsible",
+          "title": "바뀐 점 3개",
+          "child": "change_list",
+          "weight": 1
+        },
+        {
+          "id": "change_list",
+          "component": "List",
+          "children": {
+            "path": "/changes",
+            "componentId": "change"
+          }
+        },
+        {
+          "id": "change",
+          "component": "Row",
+          "children": ["change_icon", "change_text"]
+        },
+        {
+          "id": "change_icon",
+          "component": "Icon",
+          "name": "check"
+        },
+        {
+          "id": "change_text",
+          "component": "Text",
+          "text": {
+            "@path": "text"
+          }
+        },
+        {
+          "id": "terms",
+          "component": "Modal",
+          "trigger": "terms_button",
+          "content": "terms_body"
+        },
+        {
+          "id": "terms_button",
+          "component": "Button",
+          "child": "terms_label",
+          "action": {
+            "event": {
+              "name": "open"
+            }
+          }
+        },
+        {
+          "id": "terms_label",
+          "component": "Text",
+          "text": "되돌릴 조건 적기"
+        },
+        {
+          "id": "terms_body",
+          "component": "Column",
+          "children": ["terms_text", "terms_field"]
+        },
+        {
+          "id": "terms_text",
+          "component": "Text",
+          "text": "적지 않으면 오류 수만 봅니다."
+        },
+        {
+          "id": "terms_field",
+          "component": "TextField",
+          "label": "조건",
+          "variant": "longText",
+          "value": {
+            "@path": "/terms"
+          }
+        },
+        {
+          "id": "send",
+          "component": "Button",
+          "child": "send_label",
+          "variant": "primary",
+          "checks": [
+            {
+              "condition": {
+                "@call": "required",
+                "args": {
+                  "value": {
+                    "@path": "/kind"
+                  }
+                }
+              },
+              "message": "배포 방식을 골라 주세요."
+            }
+          ],
+          "action": {
+            "event": {
+              "name": "plan",
+              "userMessage": {
+                "@call": "formatString",
+                "args": {
+                  "value": "배포 방식 ${/kind/0}, 처음 트래픽 ${/share}%, 허용 오류 ${/limit}건"
+                }
+              },
+              "context": {
+                "kind": {
+                  "@path": "/kind"
+                },
+                "areas": {
+                  "@path": "/areas"
+                },
+                "owner": {
+                  "@path": "/owner"
+                },
+                "start": {
+                  "@path": "/start"
+                },
+                "check_at": {
+                  "@path": "/check_at"
+                },
+                "share": {
+                  "@path": "/share"
+                },
+                "limit": {
+                  "@path": "/limit"
+                },
+                "trust": {
+                  "@path": "/trust"
+                },
+                "rollback": {
+                  "@path": "/rollback"
+                },
+                "tested": {
+                  "@path": "/tested"
+                },
+                "order": {
+                  "@path": "/order"
+                },
+                "color": {
+                  "@path": "/color"
+                },
+                "terms": {
+                  "@path": "/terms"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "send_label",
+          "component": "Text",
+          "text": "이대로 진행"
+        }
+      ]
+    }
+  }
+]

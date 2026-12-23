@@ -50,7 +50,7 @@ impl Content {
     fn new(choice: &Choice, words: &str) -> Self {
         Self {
             text: surface::readable(Some(choice), words),
-            data: choice.data(),
+            data: choice.data.clone(),
         }
     }
 }

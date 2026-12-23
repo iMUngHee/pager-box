@@ -219,7 +219,7 @@ impl Browse {
 
     /// Leaves the picture, the search, and then past mail.
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_picture(cx) {
+        if self.close_top(window, cx) {
             return;
         }
         if self.query.is_empty() {
@@ -237,17 +237,11 @@ impl Browse {
         }
     }
 
-    fn close_picture(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(Shown {
-            view: Some((view, _)),
-            ..
-        }) = self.shown()
-            && view.read(cx).enlarged().is_some()
-        {
-            view.update(cx, |view, cx| view.close_enlarged(cx));
-            return true;
+    fn close_top(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.shown().and_then(|shown| shown.view.as_ref()) {
+            Some((view, _)) => view.update(cx, |view, cx| view.close_top(window, cx)),
+            None => false,
         }
-        false
     }
 
     /// Shows the inbox again, without a search.
@@ -468,9 +462,10 @@ impl Browse {
             let view = cx.new(|cx| {
                 let mut view = SurfaceView::new(surface, local, scroll, window, cx);
                 view.set_disabled(true, cx);
+                view.unfold();
                 view
             });
-            // The window draws the enlarged picture.
+            // The window draws what lies over the mail.
             let changes = cx.observe(&view, |_, _, cx| cx.notify());
             (view, changes)
         });
@@ -817,9 +812,10 @@ impl Browse {
         let view = view.as_ref().map(|(view, _)| view);
         parts.push(message_view::content(mail, view.cloned()));
         let id = mail.message.id;
+        let over = view.and_then(|view| view.update(cx, |view, cx| view.over(cx)));
         vec![
             message_view::header(mail, 1, controls).into_any_element(),
-            message_view::scrolled(id, scroll, narrow, parts, view, cx).into_any_element(),
+            message_view::scrolled(id, scroll, narrow, parts, over).into_any_element(),
         ]
     }
 

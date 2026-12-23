@@ -10,7 +10,7 @@ use crate::inbox::{Inbox, Progress};
 use crate::record::{Entry, Outcome};
 use crate::rich_text::rich_text;
 use crate::surface::split_body;
-use crate::surface_view::{SurfaceView, picture};
+use crate::surface_view::SurfaceView;
 use crate::theme;
 use crate::triage::{Kind, Mail, age};
 
@@ -327,33 +327,14 @@ pub fn content(mail: &Mail, view: Option<Entity<SurfaceView>>) -> Div {
 }
 
 /// The part of the panel that scrolls, with `parts` one below the other and
-/// the picture the person enlarged over them.
+/// `over` on top: an open dialog or an enlarged picture.
 pub fn scrolled(
     id: i64,
     scroll: &ScrollHandle,
     narrow: bool,
     parts: Vec<Div>,
-    view: Option<&Entity<SurfaceView>>,
-    cx: &App,
+    over: Option<AnyElement>,
 ) -> impl IntoElement + use<> {
-    let enlarged = view.and_then(|view| {
-        let image = view.read(cx).enlarged()?;
-        let view = view.clone();
-        Some(
-            div()
-                .id("enlarged")
-                .absolute()
-                .inset_0()
-                .overflow_hidden()
-                .occlude()
-                .bg(rgb(theme::WINDOW))
-                .cursor_pointer()
-                .role(accesskit::Role::Button)
-                .aria_label("사진 닫기")
-                .on_click(move |_, _, cx| view.update(cx, |view, cx| view.close_enlarged(cx)))
-                .child(div().absolute().inset_2().child(picture(&image))),
-        )
-    });
     div()
         .relative()
         .flex_1()
@@ -382,7 +363,7 @@ pub fn scrolled(
                         ),
                 ),
         )
-        .children(enlarged)
+        .children(over)
 }
 
 /// Scrolls by `pages`, less a little to keep one's place.

@@ -5,8 +5,9 @@ A macOS menu bar app for reading and answering
 between coding-agent sessions; pager-box gives the person running them an inbox.
 
 - The menu bar shows how many questions wait. New questions raise a notification.
-- A message can carry choices, fields and pictures to compare, described in
-  [A2UI](https://a2ui.org). You see what the session will read before it is sent.
+- A message can carry choices, sliders, dates, orders to arrange, dialogs and pictures to
+  compare, described in [A2UI](https://a2ui.org). You see what the session will read before
+  it is sent.
 - Past mail of 30 days is grouped by session and shows what you answered. Search covers
   the inbox and past mail.
 - An answer is stored once, even if the app or pager is stopped halfway.
@@ -39,11 +40,12 @@ pager send me "Hello" --human
 | --- | --- |
 | J, K | Next, previous mail |
 | R | Write an answer |
-| ⌘↩ | Send |
+| ⌘↩ | Send. In a dialog, close it first |
 | E | Close the mail without an answer, or every notice in a merged row. An answer you began stays |
 | ⌘F | Search |
 | Return | In past mail, unfold a session |
-| Esc | Leave the field, the picture, the search or past mail |
+| Tab, Space | Reach and press what is in a message. In a calendar the arrows move the day |
+| Esc | Close the menu, the calendar, the dialog or the picture; then leave the field, the search or past mail |
 | ⌘W | Close the window; the app leaves the Dock and stays in the menu bar |
 | ⌘Q | Quit, after asking when an answer is not sent yet; no more notifications until it is opened again |
 

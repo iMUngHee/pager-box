@@ -33,25 +33,91 @@ the person wrote. When a button was pressed, an `a2ui` block follows with the ac
 ## Choices, fields and pictures
 
 Add one fenced `a2ui` block with [A2UI](https://a2ui.org) v1.0 messages that create one surface
-from the basic catalog. [examples/compare.json](../examples/compare.json) is a complete one:
+from the basic catalog or from the app's own, which adds more inputs to it.
+[examples/compare.json](../examples/compare.json) and
+[examples/parts.json](../examples/parts.json) are complete ones:
 
 ````sh
 pager send me "$(printf 'Which one?\n\n```a2ui\n%s\n```' "$(cat examples/compare.json)")"
 ````
 
+From the basic catalog:
+
 | Component | Notes |
 | --- | --- |
 | `Text` | Markdown; `variant: "caption"` for small text |
 | `Column`, `Row`, `Card`, `Divider`, `Tabs` | `weight` shares the width of a `Row` |
+| `List` | Its `children` can be a template over an array in the data |
+| `Modal` | A button (`trigger`) that opens a dialog (`content`). The button needs an `action`, but only opens the dialog. Inputs in it belong to the same answer |
+| `Icon` | A name of the catalog, an SVG path on 24 × 24, or a path in the data to either |
 | `Image` | A `file://` URL on the same machine: PNG, JPEG, WebP, or the first frame of a GIF, up to 20 MB. At most 8 for each message; network addresses are not loaded |
-| `ChoicePicker` | One option, or many with `variant: "multipleSelection"` |
+| `Video`, `AudioPlayer` | A row with the name and the address; the app does not play them |
+| `ChoicePicker` | One option, or many with `variant: "multipleSelection"`. `displayStyle: "chips"` for short options, `filterable: true` for a menu with a search field |
 | `CheckBox`, `TextField` | `variant: "longText"` for several lines |
+| `Slider` | `min`, `max`, `steps` |
+| `DateTimeInput` | `enableDate`, `enableTime`, or both; `min` and `max` |
 | `Button` | An `event` answers; the function `openUrl` opens a web address |
 
-Other components of the catalog show their name instead.
+From the app's own catalog. A surface that uses them names this `catalogId`, and other A2UI apps
+do not show it:
+
+```text
+https://github.com/iMUngHee/pager-box/blob/main/catalog/parts.json
+```
+
+| Component | Notes |
+| --- | --- |
+| `Switch` | On or off |
+| `Number` | `min`, `max`, `step`, `unit`; `null` while nothing is typed |
+| `Rating` | `max` stars, 5 without it; `null` while nothing is given |
+| `Rank` | Options to put in order. The answer always holds the order that was shown |
+| `ColorPicker` | `#rrggbb`; `swatches` are offered first |
+| `Alert` | `info`, `success`, `warning` or `error`; `text` is Markdown |
+| `Collapsible` | A part that folds; `open: true` starts it open |
+
+One of each input, to copy. Every `value` is bound to the data model, so that the answer can hold
+it:
+
+```json
+[
+  {"id": "kind", "component": "ChoicePicker", "label": "How", "displayStyle": "chips",
+    "value": {"@path": "/kind"},
+    "options": [{"label": "At once", "value": "all"}, {"label": "In steps", "value": "steps"}]},
+  {"id": "owner", "component": "ChoicePicker", "label": "Who", "filterable": true,
+    "value": {"@path": "/owner"},
+    "options": [{"label": "search-api", "value": "search"}, {"label": "web", "value": "web"}]},
+  {"id": "start", "component": "DateTimeInput", "label": "Start", "enableDate": true,
+    "enableTime": true, "min": "2026-12-24", "value": {"@path": "/start"}},
+  {"id": "share", "component": "Slider", "label": "Traffic (%)", "min": 0, "max": 100,
+    "steps": 20, "value": {"@path": "/share"}},
+  {"id": "limit", "component": "Number", "label": "Errors to accept", "min": 0, "unit": "errors",
+    "value": {"@path": "/limit"}},
+  {"id": "trust", "component": "Rating", "label": "Confidence", "value": {"@path": "/trust"}},
+  {"id": "undo", "component": "Switch", "label": "Undo on errors", "value": {"@path": "/undo"}},
+  {"id": "order", "component": "Rank", "label": "What comes first", "value": {"@path": "/order"},
+    "options": [{"label": "Slow search", "value": "slow"}, {"label": "Log-in", "value": "login"}]},
+  {"id": "color", "component": "ColorPicker", "label": "Colour", "swatches": ["#e5484d", "#30a46c"],
+    "value": {"@path": "/color"}},
+  {"id": "note", "component": "Alert", "variant": "warning", "title": "Friday",
+    "text": "It is hard to undo on a weekend."},
+  {"id": "more", "component": "Collapsible", "title": "Details", "child": "note"},
+  {"id": "why", "component": "TextField", "label": "Why", "variant": "longText",
+    "value": {"@path": "/why"}},
+  {"id": "ask", "component": "Button", "child": "ask_text", "action": {"event": {"name": "open"}}},
+  {"id": "ask_text", "component": "Text", "text": "Add a reason"},
+  {"id": "reason", "component": "Modal", "trigger": "ask", "content": "why"}
+]
+```
+
+A date with a time comes back with the person's UTC offset, `2026-12-24T15:30:00+09:00`; a date
+alone as `2026-12-24` and a time alone as `15:30`. `min` and `max` take the same forms, and a time
+without an offset means the person's own clock. A number or a date outside its limits is not
+sent: the app names the limits instead. A date or a time that you fill in goes back in these
+forms too, also when nobody changes it.
 
 - Give each answering button an `event.userMessage`. It is the sentence the person sees before
-  sending and the first thing the session reads.
+  sending and the first thing the session reads. Without it the app writes the label and the value
+  of each input that is filled in, and the exact values are in the `a2ui` block as always.
 - The only answering button is drawn below the message, next to the person's own words. Several
   buttons stay where they are, and pressing one sends at once.
 - Use `checks` on a button to wait for a choice. The person can still answer in words.

@@ -1,0 +1,251 @@
+{
+  "catalogId": "https://github.com/iMUngHee/pager-box/blob/main/catalog/parts.json",
+  "extends": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+  "components": {
+    "Switch": {
+      "type": "object",
+      "description": "A setting that is on or off.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/Checkable"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Switch"
+            },
+            "label": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "The name of the input."
+            },
+            "value": {
+              "$ref": "common_types.json#/$defs/DynamicBoolean",
+              "description": "Whether it is on."
+            },
+            "weight": {
+              "$ref": "#/$defs/Weight"
+            }
+          },
+          "required": ["component", "label", "value"]
+        }
+      ]
+    },
+    "Rating": {
+      "type": "object",
+      "description": "A number of stars.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/Checkable"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Rating"
+            },
+            "label": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "The name of the input."
+            },
+            "value": {
+              "$ref": "common_types.json#/$defs/DynamicNumber",
+              "description": "The stars given. Nothing is given while it is null."
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10,
+              "default": 5
+            },
+            "weight": {
+              "$ref": "#/$defs/Weight"
+            }
+          },
+          "required": ["component", "label", "value"]
+        }
+      ]
+    },
+    "Number": {
+      "type": "object",
+      "description": "An amount to type or to step.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/Checkable"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Number"
+            },
+            "label": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "The name of the input."
+            },
+            "value": {
+              "$ref": "common_types.json#/$defs/DynamicNumber",
+              "description": "The amount. Nothing is typed while it is null."
+            },
+            "min": {
+              "type": "number"
+            },
+            "max": {
+              "type": "number"
+            },
+            "step": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 1
+            },
+            "unit": {
+              "type": "string",
+              "description": "Shown after the amount."
+            },
+            "weight": {
+              "$ref": "#/$defs/Weight"
+            }
+          },
+          "required": ["component", "label", "value"]
+        }
+      ]
+    },
+    "Rank": {
+      "type": "object",
+      "description": "Options to put in order.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/Checkable"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Rank"
+            },
+            "label": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "The name of the input."
+            },
+            "options": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "$ref": "common_types.json#/$defs/DynamicString",
+                    "description": "The text of the option."
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "What the answer holds for it."
+                  }
+                },
+                "required": ["label", "value"],
+                "additionalProperties": false
+              }
+            },
+            "value": {
+              "$ref": "common_types.json#/$defs/DynamicStringList",
+              "description": "The values of the options, first to last. Without it, the order of the options is filled in."
+            },
+            "weight": {
+              "$ref": "#/$defs/Weight"
+            }
+          },
+          "required": ["component", "label", "options", "value"]
+        }
+      ]
+    },
+    "ColorPicker": {
+      "type": "object",
+      "description": "A colour.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/Checkable"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "ColorPicker"
+            },
+            "label": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "The name of the input."
+            },
+            "value": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "The colour as #rrggbb, or an empty string."
+            },
+            "swatches": {
+              "type": "array",
+              "description": "Colours to offer first, as #rrggbb.",
+              "items": {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$"
+              },
+              "maxItems": 24
+            },
+            "weight": {
+              "$ref": "#/$defs/Weight"
+            }
+          },
+          "required": ["component", "label", "value"]
+        }
+      ]
+    },
+    "Collapsible": {
+      "type": "object",
+      "properties": {
+        "component": {
+          "const": "Collapsible"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "Shown also while it is folded."
+        },
+        "child": {
+          "$ref": "common_types.json#/$defs/Child",
+          "description": "What it holds."
+        },
+        "open": {
+          "type": "boolean",
+          "default": false
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": ["component", "title", "child"],
+      "description": "A part that folds."
+    },
+    "Alert": {
+      "type": "object",
+      "properties": {
+        "component": {
+          "const": "Alert"
+        },
+        "text": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "Markdown."
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "A short heading."
+        },
+        "variant": {
+          "type": "string",
+          "enum": ["info", "success", "warning", "error"],
+          "default": "info"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": ["component", "text"],
+      "description": "A remark that stands out."
+    }
+  }
+}

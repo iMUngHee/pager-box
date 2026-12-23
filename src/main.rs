@@ -5,15 +5,21 @@ mod answer_bar;
 mod approval;
 mod art;
 mod browse;
+mod color_input;
+mod day_input;
 mod files;
+mod icon;
 mod inbox;
+mod input_view;
 mod mail;
 mod media;
 mod message_view;
 mod notify;
 mod outbox;
 mod pager;
+mod parts;
 mod past;
+mod rank;
 mod record;
 mod reveal;
 mod rich_text;
@@ -23,6 +29,7 @@ mod surface_view;
 mod theme;
 mod tray;
 mod triage;
+mod values;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -74,6 +81,8 @@ fn main() {
 
 fn start(cx: &mut App) -> Result<()> {
     gpui_kit::init(cx);
+    // The words inside calendars and menus come from the library.
+    gpui_kit::component::set_locale("ko");
     theme::apply(cx);
     mail::bind_keys(cx);
     set_menu(cx);

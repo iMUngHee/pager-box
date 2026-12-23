@@ -39,7 +39,7 @@ actions!(
         OpenPrevious,
         /// Moves the keyboard to the field for the person's own words.
         Write,
-        /// Closes the enlarged picture, or leaves the text field.
+        /// Closes the dialog or the picture over the mail, or leaves the text field.
         Leave,
         /// Scrolls the open mail by a page.
         PageDown,
@@ -67,25 +67,32 @@ const REPEAT: Duration = Duration::from_secs(1);
 
 pub fn bind_keys(cx: &mut App) {
     // A letter is a command only while nothing is being written.
-    let idle = Some("Mail && !Input && !PopupMenu");
+    let idle = Some("Mail && !Input && !PopupMenu && !PopoverContent");
+    // A dialog is about the open mail, which stays until it is closed.
+    let free = Some("Mail && !Input && !PopupMenu && !PopoverContent && !PartDialog");
+    // A slider moves by these keys itself.
+    let paging = Some("Mail && !Input && !PopupMenu && !PopoverContent && !PartSlider");
     let writing = Some("Mail > Input");
+    // In a menu or a calendar, Escape closes that.
+    let leaving = Some("(Mail > Input) && !Combobox && !PopoverContent");
     cx.bind_keys([
-        KeyBinding::new("j", OpenNext, idle),
-        KeyBinding::new("k", OpenPrevious, idle),
+        KeyBinding::new("j", OpenNext, free),
+        KeyBinding::new("k", OpenPrevious, free),
         KeyBinding::new("down", OpenNext, Some("MailList")),
         KeyBinding::new("up", OpenPrevious, Some("MailList")),
-        KeyBinding::new("e", Acknowledge, idle),
-        KeyBinding::new("r", Write, idle),
+        KeyBinding::new("e", Acknowledge, free),
+        KeyBinding::new("r", Write, free),
         KeyBinding::new("enter", Write, Some("MailList")),
         // Space presses the button or option that has the focus.
         KeyBinding::new("space", PageDown, Some("MailList")),
         KeyBinding::new("shift-space", PageUp, Some("MailList")),
-        KeyBinding::new("pagedown", PageDown, idle),
-        KeyBinding::new("pageup", PageUp, idle),
+        KeyBinding::new("pagedown", PageDown, paging),
+        KeyBinding::new("pageup", PageUp, paging),
         KeyBinding::new("escape", Leave, idle),
-        KeyBinding::new("escape", Leave, writing),
+        KeyBinding::new("escape", Leave, leaving),
         KeyBinding::new("cmd-enter", Submit, Some(CONTEXT)),
         KeyBinding::new("cmd-enter", Submit, writing),
+        KeyBinding::new("cmd-enter", Submit, Some("Mail > Combobox")),
         KeyBinding::new("cmd-f", Search, Some(CONTEXT)),
         KeyBinding::new("cmd-f", Search, writing),
         KeyBinding::new("down", EnterResults, Some("MailSearch > Input")),
@@ -307,7 +314,7 @@ impl MailWindow {
                 cx.subscribe_in(&view, window, |this, _, Pressed(choice), _, cx| {
                     this.act_on_open(Act::Answer(Some(choice.clone())), cx);
                 }),
-                // This window draws the main button and the enlarged picture.
+                // This window draws the main button and what lies over the mail.
                 cx.observe(&view, |_, _, cx| cx.notify()),
             ];
             (view, subscriptions)
@@ -514,7 +521,11 @@ impl MailWindow {
     /// Scrolls the mail on screen by `pages`.
     fn turn(&self, pages: f32, cx: &mut Context<Self>) {
         match self.on_screen(cx) {
-            Some(open) => message_view::turn(&open.scroll, pages),
+            Some(open) => {
+                let view = open.surface.as_ref().map(|(view, _)| view.read(cx));
+                let dialog = view.and_then(SurfaceView::dialog_scroll);
+                message_view::turn(dialog.unwrap_or(&open.scroll), pages);
+            }
             None => self.browse.update(cx, |browse, cx| browse.turn(pages, cx)),
         }
         cx.notify();
@@ -526,13 +537,16 @@ impl MailWindow {
         }
     }
 
-    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes the dialog or the picture over the open mail. Whether there was
+    /// one.
+    fn close_top(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let open = self.on_screen(cx);
         let view = open.and_then(|open| open.surface.as_ref());
-        if let Some((view, _)) = view
-            && view.read(cx).enlarged().is_some()
-        {
-            view.update(cx, |view, cx| view.close_enlarged(cx));
+        view.is_some_and(|(view, _)| view.update(cx, |view, cx| view.close_top(window, cx)))
+    }
+
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_top(window, cx) {
             return;
         }
         let browse = self.browse.read(cx);
@@ -752,6 +766,8 @@ impl MailWindow {
                 let surface = surface.borrow();
                 surface.has_inputs() && !surface.is_touched()
             });
+        let filled_in = mail.surface.as_ref();
+        let filled_in = filled_in.is_some_and(|surface| !surface.borrow().is_blank());
         let choice = match &offer.act {
             Some(Act::Answer(choice)) => choice.clone(),
             _ => None,
@@ -762,15 +778,6 @@ impl MailWindow {
         };
         let small = || div().text_size(theme::SMALL);
         let to = mail.message.reply_to.as_deref().unwrap_or_default();
-        let incomplete = mail
-            .surface
-            .as_ref()
-            .is_some_and(|surface| surface.borrow().has_undrawn());
-        let incomplete = (incomplete && idle).then(|| {
-            small().text_color(rgb(theme::WARNING)).child(
-                "이 메일에는 아직 보여 드리지 못하는 항목이 있습니다. 그 항목은 고칠 수 없습니다.",
-            )
-        });
         let together = self.open.as_ref().map_or(1, |open| open.row.len());
         let as_written = offer.preview == Some(Preview::AsWritten);
         let as_written = as_written.then(|| {
@@ -807,7 +814,9 @@ impl MailWindow {
                         .child(
                             div()
                                 .id("preview")
-                                .max_h(px(76.))
+                                // Half a line more than four, which shows
+                                // that the text goes on.
+                                .max_h(px(81.))
                                 .overflow_y_scroll()
                                 .child(content.text),
                         )
@@ -822,11 +831,13 @@ impl MailWindow {
                                 .child(format!("함께 보내는 값: {data}"))
                         }))
                         .when(untouched, |preview| {
-                            preview.child(
-                                div()
-                                    .text_color(rgb(theme::WARNING))
-                                    .child("보낸 쪽이 미리 채운 값 그대로입니다"),
-                            )
+                            preview.child(div().text_color(rgb(theme::WARNING)).child(
+                                if filled_in {
+                                    "보낸 쪽이 미리 채운 값 그대로입니다"
+                                } else {
+                                    "아직 채운 항목이 없습니다"
+                                },
+                            ))
                         }),
                 )
         });
@@ -834,11 +845,23 @@ impl MailWindow {
         let awaited = view.and_then(|(view, _)| Some((view.clone(), view.read(cx).awaited()?)));
         let hint = offer.hint.filter(|_| idle).map(|hint| match awaited {
             Some((view, part)) => div().flex().child(
-                Button::new("missing")
-                    .link()
-                    .small()
-                    .label(hint)
-                    .tooltip("그 항목으로 가기")
+                // A button of the library keeps its text in one line.
+                small()
+                    .id("missing")
+                    .test_support()
+                    .focusable()
+                    .tab_index(0)
+                    .role(accesskit::Role::Button)
+                    .aria_label(hint.clone())
+                    .min_w_0()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .focus_visible(|link| link.border_color(rgb(theme::ACCENT_INK)))
+                    .text_color(rgb(theme::ACCENT_INK))
+                    .underline()
+                    .cursor_pointer()
+                    .child(hint)
                     .on_click(move |_, window, cx| {
                         view.update(cx, |view, cx| view.lead_to(part, window, cx));
                     }),
@@ -908,7 +931,6 @@ impl MailWindow {
             .flex_col()
             .gap_2()
             .children(problem)
-            .children(incomplete)
             .children(preview)
             .children(as_written)
             .children(hint)
@@ -985,7 +1007,8 @@ impl MailWindow {
             parts.push(pointed_out(older, mail.origin(), open));
         }
         let (id, count) = (mail.message.id, open.row.len());
-        let body = message_view::scrolled(id, &open.scroll, narrow, parts, view.as_ref(), cx);
+        let over = view.and_then(|view| view.update(cx, |view, cx| view.over(cx)));
+        let body = message_view::scrolled(id, &open.scroll, narrow, parts, over);
         let menu = self.menu(mail, cx);
         vec![
             message_view::header(mail, count, menu).into_any_element(),
@@ -1134,10 +1157,23 @@ impl Render for MailWindow {
         } else {
             vec![self.list(window, cx).into_any_element()]
         };
+        // The keys of an open dialog count wherever the focus is.
+        let open = self.on_screen(cx).and_then(|open| open.surface.as_ref());
+        let in_dialog = open.is_some_and(|(view, _)| view.read(cx).dialog_scroll().is_some());
         div()
-            .key_context(CONTEXT)
+            .key_context(if in_dialog {
+                "Mail PartDialog"
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Submit, window, cx| {
+                // What would be sent is read in the bar, which a dialog hides.
+                if this.close_top(window, cx) {
+                    // Held on, the key does not go on to send.
+                    this.finishing_key = Some(cx.background_executor().now());
+                    return;
+                }
                 if let Some(act) = this.current_offer(window, cx).and_then(|offer| offer.act) {
                     this.act_on_key(act, cx);
                 }
@@ -1216,7 +1252,7 @@ mod tests {
     // Not `super::*`: it would bring in GPUI's `test`, shadowing the built-in one.
     use std::time::Duration;
 
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px};
 
     use super::{MailWindow, bind_keys, in_sight};
@@ -1677,6 +1713,25 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn escape_closes_a_dialog_before_past_mail(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        fixture.on("read-2");
+        fixture.body(2, &form());
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        click("open-past", cx);
+        press("down", cx);
+        assert_eq!(past(&mail, cx), Some(2));
+        click("dialog:open", cx);
+        assert!(is_drawn("close-dialog", cx));
+        press("escape", cx);
+        assert!(!is_drawn("close-dialog", cx));
+        assert_eq!(past(&mail, cx), Some(2));
+        press("escape", cx);
+        assert_eq!(past(&mail, cx), None);
+    }
+
+    #[gpui_kit::test]
     fn a_search_finds_the_inbox_first_and_then_past_mail(cx: &mut TestAppContext) {
         let fixture = Fixture::new(3);
         fixture.on("read-1");
@@ -2045,6 +2100,216 @@ mod tests {
         assert!(!is_drawn("missing", cx));
         click("answer", cx);
         assert!(fixture.sent()[0].contains("시안 b 선택"));
+    }
+
+    /// A menu, a day, a time and a dialog, and a button that waits for the time.
+    fn form() -> String {
+        let bound = |path: &str| serde_json::json!({ "@path": path });
+        let options = serde_json::json!([
+            {"label": "하나", "value": "one"}, {"label": "둘", "value": "two"}]);
+        let menu = |id: &str| {
+            serde_json::json!({"id": id, "component": "ChoicePicker", "label": id,
+                "filterable": true, "options": options, "value": bound(&format!("/{id}"))})
+        };
+        let text =
+            |id: &str, text: &str| serde_json::json!({"id": id, "component": "Text", "text": text});
+        let names = ["menu", "day", "clock", "name", "other"];
+        let held = names.map(|name| (name.to_owned(), bound(&format!("/{name}"))));
+        let held: serde_json::Map<String, serde_json::Value> = held.into_iter().collect();
+        let block = serde_json::json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": crate::parts::CATALOG_ID,
+            "dataModel": {"menu": [], "day": "2026-12-24", "clock": "", "name": "", "other": []},
+            "components": [
+                {"id": "root", "component": "Column",
+                    "children": ["menu", "day", "clock", "dialog", "send"]},
+                menu("menu"),
+                {"id": "day", "component": "DateTimeInput", "label": "날", "enableDate": true,
+                    "value": bound("/day")},
+                {"id": "clock", "component": "DateTimeInput", "label": "시각",
+                    "enableTime": true, "value": bound("/clock")},
+                {"id": "dialog", "component": "Modal", "trigger": "ask", "content": "inside"},
+                {"id": "ask", "component": "Button", "child": "ask_text",
+                    "action": {"event": {"name": "ask"}}},
+                text("ask_text", "더 묻기"),
+                {"id": "inside", "component": "Column", "children": ["name", "other"]},
+                {"id": "name", "component": "TextField", "label": "이름", "value": bound("/name")},
+                menu("other"),
+                {"id": "send", "component": "Button", "child": "send_text",
+                    "checks": [{"message": "시각을 골라 주세요", "condition":
+                        {"@call": "required", "args": {"value": bound("/clock")}}}],
+                    "action": {"event": {"name": "sent", "context": held}}},
+                text("send_text", "보내기")]}});
+        format!("물음\n\n```a2ui\n{block}\n```")
+    }
+
+    /// Moves the focus on like Tab, which the window around the mail handles,
+    /// until it is on a control of this kind and name.
+    fn tab_to(role: gpui_kit::Role, label: &str, cx: &mut VisualTestContext) {
+        for _ in 0..30 {
+            let is_there = cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.render_frame(cx);
+                window.find_all_by_role(role).iter().any(|control| {
+                    control.focused() == Some(true)
+                        && control.label().unwrap_or_default().starts_with(label)
+                })
+            });
+            cx.run_until_parked();
+            if is_there {
+                return;
+            }
+        }
+        panic!("the focus never came to {role:?} {label:?}");
+    }
+
+    fn enter(text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.input(text, cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_only_the_topmost_thing(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.body(1, &form());
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.mails()[0].unreadable, None));
+        click("dialog:open", cx);
+        // It starts in the first input.
+        enter("가", cx);
+        tab_to(gpui_kit::Role::ComboBox, "", cx);
+        press("enter", cx);
+        press("escape", cx);
+        assert!(is_drawn("close-dialog", cx), "only the menu closes");
+        // The menu has the focus again.
+        press("enter", cx);
+        press("down", cx);
+        press("enter", cx);
+        press("escape", cx);
+        assert!(!is_drawn("close-dialog", cx));
+
+        // The hint reaches the time that nobody asked for yet.
+        click("missing", cx);
+        // A button waits for the key to be let go.
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        });
+        press("cmd-enter", cx);
+        let sent = fixture.sent().join("\n");
+        assert!(sent.contains(r#""name":"가""#), "{sent}");
+        assert!(sent.contains(r#""clock":"09:00""#), "{sent}");
+        assert!(!sent.contains(r#""other":[]"#), "{sent}");
+    }
+
+    #[gpui_kit::test]
+    fn sending_is_not_done_behind_a_dialog(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.body(1, &form().replace(r#""clock":"""#, r#""clock":"10:00""#));
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        click("dialog:open", cx);
+        enter("가", cx);
+        press("cmd-enter", cx);
+        assert!(!is_drawn("close-dialog", cx));
+        // The key is still held.
+        press("cmd-enter", cx);
+        assert!(fixture.sent().is_empty());
+        mail.update(cx, |mail, _| mail.finishing_key = None);
+        press("cmd-enter", cx);
+        assert!(fixture.sent().join("").contains(r#""name":"가""#));
+    }
+
+    #[gpui_kit::test]
+    fn a_dialog_starts_in_its_first_control_and_closes_what_is_open_in_it(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        // A switch has no field of its own that could be asked for the focus.
+        let form = form()
+            .replace(
+                r#""children":["name","other"]"#,
+                r#""children":["on","day2","name","other"]"#,
+            )
+            .replace(
+                r#"{"id":"day","#,
+                r#"{"id":"on","component":"Switch","label":"켜기","value":{"@path":"/on"}},
+                {"id":"day2","component":"DateTimeInput","label":"다른 날","enableDate":true,
+                    "value":{"@path":"/day2"}},
+                {"id":"day","#,
+            );
+        fixture.body(1, &form);
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.mails()[0].unreadable, None));
+        click("dialog:open", cx);
+        let is_on = |label: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let named = window.find_all_by_label(label);
+                named.iter().any(|control| control.focused() == Some(true))
+            })
+        };
+        assert!(is_on("켜기", cx));
+        tab_to(gpui_kit::Role::Button, "다른 날", cx);
+        cx.update(|window, cx| window.press("enter", cx));
+        cx.run_until_parked();
+        assert!(is_drawn("days", cx));
+        press("cmd-enter", cx);
+        assert!(!is_drawn("close-dialog", cx));
+        click("dialog:open", cx);
+        assert!(!is_drawn("days", cx), "it lies closed again");
+    }
+
+    #[gpui_kit::test]
+    fn space_opens_a_menu(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.body(1, &form().replace(r#""clock":"""#, r#""clock":"10:00""#));
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        tab_to(gpui_kit::Role::ComboBox, "", cx);
+        press("space", cx);
+        enter("둘", cx);
+        press("enter", cx);
+        press("cmd-enter", cx);
+        let sent = fixture.sent().join("\n");
+        assert!(sent.contains(r#""menu":["two"]"#), "{sent}");
+    }
+
+    #[gpui_kit::test]
+    fn a_menu_that_was_used_does_not_hold_the_answer(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.body(1, &form().replace(r#""clock":"""#, r#""clock":"10:00""#));
+        let inbox = fixture.start(cx);
+        let (_mail, cx) = open(&inbox, cx);
+        tab_to(gpui_kit::Role::ComboBox, "", cx);
+        press("enter", cx);
+        enter("둘", cx);
+        press("enter", cx);
+        press("cmd-enter", cx);
+        let sent = fixture.sent().join("\n");
+        assert!(sent.contains(r#""menu":["two"]"#), "{sent}");
+    }
+
+    #[gpui_kit::test]
+    fn the_keys_of_an_open_calendar_are_its_own(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        fixture.body(2, &form().replace(r#""clock":"""#, r#""clock":"10:00""#));
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        tab_to(gpui_kit::Role::Button, "날:", cx);
+        press("enter", cx);
+        for key in ["e", "j", "k", "r"] {
+            press(key, cx);
+        }
+        assert_eq!(shown(&mail, cx), Some(2));
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.mails().len(), 2));
+        press("pagedown", cx);
+        press("cmd-enter", cx);
+        let sent = fixture.sent().join("\n");
+        assert!(sent.contains(r#""day":"2027-01-24""#), "{sent}");
     }
 
     #[gpui_kit::test]
