@@ -72,6 +72,7 @@ send mail as the person.
 | Resource | Taken by | Given back |
 | --- | --- | --- |
 | pager process | `store::pager` | Waited for, or killed after 30 seconds, 90 for `pager wait` |
+| The inbox, against a second app | `store::instance` | When the app ends, however it ends |
 | Menu bar item | `shell::tray::Tray` | When `Shell` in `main.rs` drops it at the end |
 | Window | `show_window` in `main.rs` | When closed; the inbox stays |
 | Pictures | `ui::form::surface_view` | With the open mail |

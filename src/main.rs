@@ -18,6 +18,7 @@ use domain::message::Origin;
 use domain::triage::Kind;
 use shell::notify;
 use shell::tray::{Tray, TrayCommand};
+use store::instance::{self, Claim, Instance};
 use store::pager::Pager;
 use store::text_size;
 use ui::shared::art;
@@ -28,6 +29,7 @@ const APP_ID: &str = "io.github.imunghee.pager-box";
 
 /// What outlives any one window.
 struct Shell {
+    _instance: Instance,
     /// Held because dropping it removes the menu bar item.
     tray: Tray,
     inbox: Entity<Inbox>,
@@ -54,7 +56,12 @@ fn main() {
     let app = gpui_kit::application()
         .with_assets(art::Assets)
         .with_quit_mode(QuitMode::Explicit);
-    app.on_reopen(|cx| show_window(None, cx));
+    app.on_reopen(|cx| {
+        // A second app has none while it ends.
+        if cx.has_global::<Shell>() {
+            show_window(None, cx);
+        }
+    });
     app.run(|cx| {
         if let Err(error) = start(cx) {
             // Without the menu bar item nothing could reopen or quit the app.
@@ -65,6 +72,24 @@ fn main() {
 }
 
 fn start(cx: &mut App) -> Result<()> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    let pager = Pager::from_env();
+    let program = std::env::current_exe()?;
+    let lock = home
+        .join(FOLDER)
+        .join(format!("running-{}", pager.session()));
+    let instance = match instance::claim(&lock, &program)? {
+        Claim::First(instance) => instance,
+        Claim::Taken(running) => {
+            eprintln!("pager-box: already running: {}", running.display());
+            if let Err(error) = instance::show(&running) {
+                eprintln!("pager-box: {error:#}");
+            }
+            cx.quit();
+            return Ok(());
+        }
+    };
+
     gpui_kit::init(cx);
     // The words inside calendars and menus come from the library.
     gpui_kit::component::set_locale("ko");
@@ -74,9 +99,7 @@ fn start(cx: &mut App) -> Result<()> {
     cx.set_app_identity(APP_ID, "pager-box");
 
     let (tray, commands) = Tray::new().context("cannot create the menu bar item")?;
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     follow_text_size(&home, cx);
-    let pager = Pager::from_env();
     let files = files_of(&home, &pager);
     let inbox = cx.new(|cx| Inbox::new(pager, home, files, cx));
     cx.observe(&inbox, |inbox, cx| {
@@ -111,6 +134,7 @@ fn start(cx: &mut App) -> Result<()> {
     cx.on_window_closed(|cx, _| leave_dock_without_window(cx))
         .detach();
     cx.set_global(Shell {
+        _instance: instance,
         tray,
         inbox,
         window: None,

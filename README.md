@@ -63,6 +63,7 @@ account:
   pager.
 - `*.damaged.*`: the original of a file that could not be read. That of a record is deleted
   after 30 days; that of an outbox stays until you delete it.
+- `running-*`: which copy of the app runs. A second one shows the window of the first and ends.
 - `text-size`: the size of the text, when you changed it.
 
 Set `PAGER_BOX_SESSION` to use another inbox, for example in tests.

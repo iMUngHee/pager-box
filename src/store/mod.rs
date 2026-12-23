@@ -3,6 +3,7 @@
 #[expect(dead_code, reason = "signs approvals once pager can verify them")]
 pub mod approval;
 pub mod files;
+pub mod instance;
 pub mod outbox;
 pub mod pager;
 pub mod record;
