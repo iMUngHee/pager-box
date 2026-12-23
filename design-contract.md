@@ -216,6 +216,7 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 - Every part sits in the raised block with one line around it; titles of groups are 13
   semibold above the block, with the value or hint in secondary text beside them.
 - Selected options carry the accent line and a filled mark, never colour alone.
+- The answer bar and the message share one column, so both begin at the same line.
 - The answer bar stays at the panel's foot: exact text, a free reply field, one primary button.
   Words that go as they are written are not repeated above their field.
 - The only answering button of a message moves into the bar. Several stay in place and wrap where

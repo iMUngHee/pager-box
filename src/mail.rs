@@ -46,6 +46,9 @@ const CONTEXT: &str = "Mail";
 const NARROW: Pixels = px(1000.);
 /// Room for the window's own buttons.
 const TITLE_BAR: Pixels = px(46.);
+/// The widest a message gets. The answer bar shares it, so both begin at the
+/// same line.
+const COLUMN: Pixels = px(720.);
 /// As tall as the text field with one line.
 const CONTROL: Pixels = px(36.);
 
@@ -480,13 +483,7 @@ impl MailWindow {
             .when(!status.is_empty(), |side| {
                 side.child(foot(theme::MUTED, None, status).id("status"))
             })
-            .when(!empty, |side| {
-                side.child(foot(
-                    theme::MUTED,
-                    None,
-                    "J 다음  K 이전  R 답장  Space 내리기".into(),
-                ))
-            })
+            .when(!empty, |side| side.child(key_hints()))
     }
 
     fn row(
@@ -834,16 +831,12 @@ impl MailWindow {
                 button.child(div().text_size(theme::SMALL).child(key))
             })
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
-        div()
-            .flex_none()
+        let bar = div()
+            .w_full()
+            .max_w(COLUMN)
             .flex()
             .flex_col()
             .gap_2()
-            .px(if narrow { px(14.) } else { px(20.) })
-            .pt(px(10.))
-            .pb(px(14.))
-            .border_t_1()
-            .border_color(rgb(theme::LINE))
             .children(problem)
             .children(incomplete)
             .children(preview)
@@ -869,7 +862,17 @@ impl MailWindow {
                     })
                     .children(words_alone)
                     .child(main),
-            )
+            );
+        div()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .px(side(narrow))
+            .pt(px(10.))
+            .pb(px(14.))
+            .border_t_1()
+            .border_color(rgb(theme::LINE))
+            .child(bar)
     }
 
     fn mail(
@@ -935,7 +938,7 @@ impl MailWindow {
         });
         let content = div()
             .w_full()
-            .max_w(px(720.))
+            .max_w(COLUMN)
             .flex()
             .flex_col()
             .gap(px(18.))
@@ -956,7 +959,7 @@ impl MailWindow {
             })
             .children(unreadable)
             .children(view);
-        let side = if narrow { px(20.) } else { px(34.) };
+        let side = side(narrow);
         vec![
             self.header(mail, cx).into_any_element(),
             div()
@@ -1046,6 +1049,46 @@ impl MailWindow {
             body.into_any_element(),
         ]
     }
+}
+
+/// The margin beside a message and the answer bar.
+fn side(narrow: bool) -> Pixels {
+    if narrow { px(20.) } else { px(34.) }
+}
+
+/// What the keys of the list do.
+fn key_hints() -> impl IntoElement {
+    let keys = [
+        ("J", "다음"),
+        ("K", "이전"),
+        ("R", "답장"),
+        ("Space", "내리기"),
+    ];
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(12.))
+        .gap_y_1()
+        .px(px(18.))
+        .py(px(12.))
+        .text_size(theme::SMALL)
+        .text_color(rgb(theme::MUTED))
+        .children(keys.map(|(key, does)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(theme::LINE))
+                        .bg(rgb(theme::FIELD))
+                        .child(key),
+                )
+                .child(does)
+        }))
 }
 
 /// Whether any of the child at `item` was visible in the last frame.

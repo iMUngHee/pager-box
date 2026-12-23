@@ -1,6 +1,6 @@
 //! The pager CLI, which is the app's only way to messages.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -172,7 +172,7 @@ impl Pager {
                 notes: stored.notes,
             };
         }
-        let said = String::from_utf8_lossy(&finished.stderr).trim().to_owned();
+        let said = reason(&finished.stderr);
         match finished.status.code() {
             Some(HOLDER_CHANGED) => Sent::HolderChanged,
             Some(0) | None => Sent::Unknown(said),
@@ -185,7 +185,7 @@ impl Pager {
             .finish(args)?
             .ok_or_else(|| anyhow!(self.timed_out()))?;
         if !finished.status.success() {
-            bail!("{}", String::from_utf8_lossy(&finished.stderr).trim());
+            bail!(reason(&finished.stderr));
         }
         Ok(finished.stdout)
     }
@@ -206,7 +206,12 @@ impl Pager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("cannot run {}", self.program.display()))?;
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    anyhow!("pager를 찾을 수 없습니다. 설치한 뒤 앱을 다시 여세요")
+                }
+                _ => anyhow!("{} 실행 실패: {error}", self.program.display()),
+            })?;
         // Read while it runs: a full pipe would keep it from ever ending.
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
@@ -271,6 +276,17 @@ fn send_args<'a>(session: &'a str, reply: &'a Reply) -> Vec<&'a str> {
     args
 }
 
+/// Why pager failed, from what it printed for a terminal.
+fn reason(stderr: &[u8]) -> String {
+    let said = String::from_utf8_lossy(stderr);
+    let said = said.trim();
+    // SQLite's words, which pager passes on.
+    if said.contains("database is locked") {
+        return "다른 프로그램이 pager 저장소를 쓰고 있습니다".into();
+    }
+    said.strip_prefix("pager: ").unwrap_or(said).to_owned()
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -310,6 +326,25 @@ pub mod tests {
             time_limit: Duration::from_secs(10),
         };
         (dir, pager)
+    }
+
+    #[test]
+    fn a_failure_is_told_in_the_words_of_the_app() {
+        let locked = b"pager: store: database is locked (5) (SQLITE_BUSY)\n";
+        assert_eq!(
+            reason(locked),
+            "다른 프로그램이 pager 저장소를 쓰고 있습니다"
+        );
+        assert_eq!(reason(b"pager: body is too long\n"), "body is too long");
+        assert_eq!(reason(b"other\n"), "other");
+
+        let missing = Pager {
+            program: "/nonexistent/pager".into(),
+            session: "s".into(),
+            time_limit: TIME_LIMIT,
+        };
+        let error = missing.list().unwrap_err().to_string();
+        assert!(error.contains("찾을 수 없습니다"), "{error}");
     }
 
     #[test]

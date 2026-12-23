@@ -573,7 +573,7 @@ pub mod tests {
     const PAGER: &str = r#"
 dir=$(dirname "$0")
 case $1 in
-ls) [ -e "$dir/unlistable" ] && { echo locked >&2; exit 1; }
+ls) [ -e "$dir/unlistable" ] && { echo "pager: database is locked (5)" >&2; exit 1; }
     sep=''; printf '['
     for id in $(seq 1 $(cat "$dir/count")); do
       [ -e "$dir/read-$id" ] && continue
@@ -587,7 +587,7 @@ read) [ -e "$dir/unreadable" ] && { echo busy >&2; exit 1; }; touch "$dir/read-$
 send) echo "$*" >> "$dir/sent"
     [ -e "$dir/killed" ] && kill -9 $$
     [ -e "$dir/taken" ] && exit 4
-    [ -e "$dir/refused" ] && { echo too long >&2; exit 1; }
+    [ -e "$dir/refused" ] && { echo "pager: too long" >&2; exit 1; }
     echo '{"id":9,"to":"a","existing":false,"notes":[]}' ;;
 esac"#;
 
@@ -737,7 +737,8 @@ esac"#;
             inbox.read_with(cx, |inbox, _| {
                 assert_eq!(inbox.words(&origin(1)), "네");
                 assert_eq!(inbox.progress(&origin(1)), Progress::Open);
-                assert!(inbox.problem(&origin(1)).unwrap().contains(reason));
+                let problem = inbox.problem(&origin(1)).unwrap();
+                assert!(problem.contains(reason) && !problem.contains("pager:"));
             });
             assert!(
                 matches!(fixture.heard.borrow().last(), Some(Announcement::NotSent { reason: said, .. }) if said.contains(reason))
@@ -969,7 +970,7 @@ esac"#;
         fixture.on("unlistable");
         poll(cx);
         inbox.read_with(cx, |inbox, _| {
-            assert!(inbox.trouble().unwrap().contains("locked"));
+            assert!(inbox.trouble().unwrap().contains("쓰고 있습니다"));
             assert_eq!(inbox.mails().len(), 1);
         });
         fixture.off("unlistable");
