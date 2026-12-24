@@ -203,6 +203,7 @@ mod tests {
             event: event.into(),
             body: "B 선택\n\n여백 때문에".into(),
             data: Some(json!({"pick": ["b"]})),
+            decision: None,
         }
     }
 

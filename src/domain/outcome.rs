@@ -6,6 +6,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::domain::approval::Decision;
 use crate::domain::message::Origin;
 
 /// How long past mail is shown.
@@ -21,6 +22,9 @@ pub enum Outcome {
         body: String,
         /// What the message's surface held when a button of it answered.
         data: Option<Value>,
+        /// The decision, when the person signed one.
+        #[serde(default)]
+        decision: Option<Decision>,
     },
     /// Closed without an answer.
     Acknowledged,

@@ -86,7 +86,8 @@ catalog; `own` parts are added by this app's catalog, which extends the basic on
 
 Rules that change the result: a local sender's session can end (the reply is refused and the
 draft stays); a remote sender gets the reply only after relay; buttons an agent defines send
-an ordinary reply and never count as signed approval.
+an ordinary reply and never count as signed approval. A decision that pager does not accept leaves
+the question where it is, with the reason.
 
 ### Journeys
 
@@ -173,6 +174,19 @@ J7 — Find old mail
 3. Without a search: "지난 메일" at the foot of the list → past mail, one row per session with
    its newest title and count, newest session first; a row unfolds to that session's mail by time.
 4. Open an answered message → the sent text comes first, then its parts, frozen as chosen.
+
+J11 — Approve
+1. Open a question that asks for approval → its text stands in a frame as it was sent, and the
+   header says "승인 요청".
+2. The key is not registered → "승인" is off and there is no "거절"; the bar says why, with the
+   fingerprint and "등록 명령 복사". Run the commands in a terminal and come back → both are on.
+3. ⌘Enter or "거절" → macOS asks for Touch ID or the password, and the button says "본인 확인 중".
+   Cancel → nothing is sent, the words stay, and the reason shows.
+4. Confirm → the answer goes and the next mail opens. The foot says that pager checked the
+   signature.
+5. pager does not accept it → the mail stays with the reason, a notification tells it when the
+   window is away, and it can be decided again unless an earlier decision stands.
+6. Write and press "글만 보내기" → the words go without a decision or a signature.
 ```
 
 ## Data & State Model
@@ -339,7 +353,9 @@ week, then the date.
 - 2026-12-24: changes in code are shown as a structure rather than as lines of a diff. The owner chose
   layers as columns from left to right, over layers as rows and over two drawings side by side.
 - 2026-12-24: a table is for reading. Choosing rows is left to the ChoicePicker until a message needs it.
-- Open: signed approval waits until pager can verify a signature.
+- 2026-12-24: a question for approval is shown as plain text in a frame, because the person signs
+  exactly that. Approve and decline sit in the bar, and macOS asks who they are. Until the key is
+  registered both are off, and the bar gives the commands and the fingerprint.
 
 Decided for you
 - Mail that needs an answer comes first; notices sit below it.

@@ -44,8 +44,8 @@ Test code may use every layer.
 4. `domain::offer::offer` decides what the bar below the mail can do and the exact text that
    would go.
 5. `Inbox` writes the answer to `store::outbox` before it runs pager, and removes it after
-   pager has it and the mail is marked as read, or when pager refused it and the words are back
-   in the field. An unfinished one is sent again with the same event id, which pager stores
+   pager has it and the mail is marked as read, or when pager refused it or did not accept the
+   decision in it, and the words are back in the field. An unfinished one is sent again with the same event id, which pager stores
    once.
 6. `store::record` keeps what became of the mail for 30 days.
 
@@ -67,7 +67,13 @@ asked about again rather than taken for lost.
 account only, and moves a file it cannot read aside instead of writing over it.
 
 **The person's word.** An answer is not proof of approval: any process of the same user can
-send mail as the person.
+send mail as the person. A session that needs proof asks for a signed one. `domain::approval`
+makes the bytes that pager defines, and the bundled helper signs them with a key in the Secure
+Enclave after Touch ID or the password. The app never says whose key counts: the person puts the
+public half into a file that only an administrator can change, and pager judges. What is signed is
+shown as it was sent, with characters that hide or reorder text written out, and stays the same
+while the mail is open. What remains: a process of the same user could put a key pair of its own in
+place, or replace the app, before the key is registered. Nothing in the app can rule that out.
 
 | Resource | Taken by | Given back |
 | --- | --- | --- |
@@ -75,6 +81,7 @@ send mail as the person.
 | The inbox, against a second app | `store::instance` | When the app ends, however it ends |
 | Menu bar item | `shell::tray::Tray` | When `Shell` in `main.rs` drops it at the end |
 | Window | `show_window` in `main.rs` | When closed; the inbox stays |
+| Signing helper | `store::approval` | When the person answers the system prompt; without a time limit |
 | Pictures | `ui::form::surface_view` | With the open mail |
 
 ## Extension paths
@@ -106,6 +113,9 @@ a task. `Inbox::read_past` is an example.
 - **The window never waits for pager.** Everything that runs it goes to the background.
 - **The open mail and the inbox are separate.** The window can close and open again without
   losing words that were not sent.
+- **A decision that does not count leaves the question open.** pager stores the answer, but the
+  session still waits. The app also asks for no signature while the key is not registered on this
+  machine, so that nobody mistakes the text of an answer for an approval.
 - **The answer is text first.** A session reads the text. The data after it is for programs.
 - **One crate.** A build of the whole app is the only product. The policy test keeps the
   layers apart without the manifests of a workspace.
@@ -114,9 +124,8 @@ a task. `Inbox::read_past` is an example.
 
 ## Debt
 
-- `ui/window/mail.rs` is about 2,400 lines and `ui/form/surface_view.rs` about 1,900, tests
+- `ui/window/mail.rs` is about 2,550 lines and `ui/form/surface_view.rs` about 1,900, tests
   included. Each still has one job, but both grow with every part.
-- `store::approval` signs approvals and nothing uses it. pager cannot verify a signature yet.
 - A few messages from pager are shown in English.
 
 ## Open decisions
@@ -131,5 +140,3 @@ a task. `Inbox::read_past` is an example.
 - **Hostile messages.** `Surface::parse` is tested with examples. Fuzzing it would look for
   panics and endless work. Proposal: do it when mail can come from people outside this machine's
   own peers.
-- **Proof of approval.** Which store verifies, and where a public key is kept, is decided
-  together with pager.

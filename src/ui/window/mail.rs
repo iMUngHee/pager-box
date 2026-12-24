@@ -14,6 +14,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::app::inbox::{Inbox, Progress};
+use crate::domain::approval::Decision;
 use crate::domain::message::{INBOX_NAME, Origin};
 use crate::domain::offer::{Act, Offer, Preview, Situation, offer};
 use crate::domain::stack::stack;
@@ -180,7 +181,11 @@ impl MailWindow {
                 }
             }),
             // Mail that arrived behind other windows counts as new until then.
-            cx.observe_window_activation(window, |this, window, cx| this.see(window, cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.see(window, cx);
+                // The person may come back from registering the key.
+                this.check_key(cx);
+            }),
         ];
         let mut this = Self {
             inbox,
@@ -263,7 +268,9 @@ impl MailWindow {
         let last = if questions > 0 { questions } else { rows.len() };
         // One that is being sent or closed is about to leave.
         let inbox = self.inbox.read(cx);
-        let is_free = |row: &&Vec<Origin>| inbox.progress(&row[0]) != Progress::Busy;
+        let is_leaving =
+            |origin: &Origin| matches!(inbox.progress(origin), Progress::Busy | Progress::Signing);
+        let is_free = |row: &&Vec<Origin>| !is_leaving(&row[0]);
         let (above, below) = rows.split_at(next.min(last.saturating_sub(1)));
         let next = below.iter().chain(above.iter().rev()).find(is_free);
         match next.map(|row| row[0].clone()) {
@@ -350,6 +357,7 @@ impl MailWindow {
         self.list_scroll.scroll_to_item(item);
         self.update_surface(cx);
         self.see(window, cx);
+        self.check_key(cx);
         // A field of the mail before may have had the focus.
         self.focus_list(window, cx);
         cx.notify();
@@ -403,6 +411,15 @@ impl MailWindow {
         }
     }
 
+    /// Finds out whether the person can approve, when the open mail asks for it.
+    fn check_key(&self, cx: &mut Context<Self>) {
+        let inbox = self.inbox.read(cx);
+        let mail = self.open.as_ref().and_then(|open| inbox.mail(&open.origin));
+        if mail.is_some_and(|mail| mail.message.approval_wanted) {
+            self.inbox.update(cx, |inbox, cx| inbox.check_key(cx));
+        }
+    }
+
     fn update_surface(&self, cx: &mut Context<Self>) {
         let Some(Open {
             origin,
@@ -444,6 +461,8 @@ impl MailWindow {
             kind: mail.kind,
             can_answer: mail.message.reply_to.is_some(),
             words: self.inbox.read(cx).words(mail.origin()),
+            wants_approval: mail.message.approval_wanted,
+            can_sign: self.inbox.read(cx).can_sign(mail),
             main_button: view.and_then(SurfaceView::main_button),
             has_buttons: view.is_some_and(SurfaceView::has_buttons),
             pointed: view.and_then(|view| view.pointed_choice(window)),
@@ -462,6 +481,12 @@ impl MailWindow {
         self.inbox.update(cx, |inbox, cx| match act {
             Act::Answer(choice) => {
                 inbox.answer(row, choice.as_ref(), cx);
+            }
+            Act::Decide(decision) => {
+                // A question stands alone in its row.
+                if let [origin, ..] = row {
+                    inbox.decide(origin, decision, cx);
+                }
             }
             Act::Acknowledge => {
                 inbox.acknowledge(row, cx);
@@ -748,6 +773,59 @@ impl MailWindow {
             })
     }
 
+    /// Why the person cannot approve `mail` yet, or what its machine needs for
+    /// that, with the commands that help.
+    fn key_line(&self, mail: &Mail, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let line = |color| {
+            div()
+                .id("key")
+                .text_size(theme::SMALL)
+                .text_color(rgb(color))
+        };
+        let own = match self.inbox.read(cx).own_key()? {
+            Ok(own) => own,
+            Err(problem) => {
+                let problem = format!("승인에 쓸 키를 준비하지 못했습니다: {problem}");
+                return Some(line(theme::BAD).child(problem));
+            }
+        };
+        let is_remote = mail.message.src_peer.is_some();
+        if own.is_registered && !is_remote {
+            return None;
+        }
+        let (color, text) = if is_remote {
+            let machine = mail.machine();
+            let text = format!("{machine}에 이 Mac의 승인 키가 등록되어 있어야 인정됩니다.");
+            (theme::MUTED, text)
+        } else {
+            let text = "이 Mac에 승인 키를 등록해야 승인할 수 있습니다. 명령을 복사해 터미널에서 한 번 실행하고 돌아오세요.";
+            (theme::WARNING, text.to_owned())
+        };
+        let commands = own.public.commands();
+        let copy = Button::new("copy-commands")
+            .ghost()
+            .small()
+            .label("등록 명령 복사")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(commands.clone()));
+                this.inbox.update(cx, |inbox, cx| {
+                    inbox.say("등록 명령을 복사했습니다", cx);
+                });
+            }));
+        let fingerprint = div()
+            .text_color(rgb(theme::MUTED))
+            .child(format!("키 지문 {}", own.public.fingerprint()));
+        let text = div().flex_1().min_w_0().child(text).child(fingerprint);
+        Some(
+            line(color)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(text)
+                .child(copy),
+        )
+    }
+
     fn bar(
         &self,
         mail: &Mail,
@@ -894,19 +972,21 @@ impl MailWindow {
                             .on_click(cx.listener(|this, _, _, cx| this.give_up(cx))),
                     )
                 })
-                .child(
-                    Button::new("copy-answer")
-                        .ghost()
-                        .small()
-                        .label(if self.copied {
-                            "복사했습니다"
-                        } else {
-                            "답 복사"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.copy(choice.as_ref(), cx);
-                        })),
-                )
+                .when(!mail.message.approval_wanted, |line| {
+                    line.child(
+                        Button::new("copy-answer")
+                            .ghost()
+                            .small()
+                            .label(if self.copied {
+                                "복사했습니다"
+                            } else {
+                                "답 복사"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy(choice.as_ref(), cx);
+                            })),
+                    )
+                })
         });
         let left_out = (offer.words_alone && is_touched).then(|| {
             small()
@@ -923,12 +1003,27 @@ impl MailWindow {
                 .disabled(!idle)
                 .on_click(cx.listener(|this, _, _, cx| this.act_on_open(Act::Answer(None), cx)))
         });
+        let decline = offer.decline.then(|| {
+            Button::new("decline")
+                .outline()
+                .h(CONTROL)
+                .label(Decision::Decline.label())
+                .disabled(!idle)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.act_on_open(Act::Decide(Decision::Decline), cx);
+                }))
+        });
+        let approval = mail
+            .message
+            .approval_wanted
+            .then(|| self.key_line(mail, cx));
         let main = Button::new("answer")
             .primary()
             .h(CONTROL)
             .label(match progress {
                 Progress::Open => offer.label,
                 Progress::Busy => "보내는 중".into(),
+                Progress::Signing => "본인 확인 중".into(),
                 Progress::Unknown => "확인하는 중".into(),
             })
             .loading(!idle)
@@ -944,6 +1039,7 @@ impl MailWindow {
             .flex_col()
             .gap_2()
             .children(problem)
+            .children(approval.flatten())
             .children(preview)
             .children(as_written)
             .children(hint)
@@ -967,6 +1063,7 @@ impl MailWindow {
                         line.child(div().flex_1())
                     })
                     .children(words_alone)
+                    .children(decline)
                     .child(main),
             );
         div()
@@ -1353,6 +1450,39 @@ mod tests {
         press("e", cx);
         assert_eq!(shown(&mail, cx), None);
         assert_eq!(fixture.sent().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn an_approval_waits_for_the_key_and_then_for_the_person(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        fixture.on("asks");
+        let inbox = fixture.start(cx);
+        let (mail, cx) = open(&inbox, cx);
+        cx.run_until_parked();
+        assert_eq!(shown(&mail, cx), Some(2));
+        assert!(is_drawn("copy-commands", cx) && !is_drawn("decline", cx));
+        press("cmd-enter", cx);
+        assert!(fixture.sent().is_empty(), "it would count for nothing");
+        click("copy-commands", cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert!(copied.is_some_and(|text| text.contains("/etc/pager/approval-keys")));
+
+        // The person registers it in a terminal and comes back.
+        fixture.on("registered");
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(!is_drawn("copy-commands", cx));
+        click("decline", cx);
+        assert!(fixture.sent()[0].contains("--decision decline"));
+        pause(cx);
+        assert_eq!(shown(&mail, cx), Some(1));
+        press("cmd-enter", cx);
+        let sent = fixture.sent().join(" ");
+        assert!(
+            sent.contains("--in-reply-to o/1 --decision approve"),
+            "{sent}"
+        );
     }
 
     #[gpui_kit::test]

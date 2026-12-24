@@ -1,99 +1,96 @@
-//! Evidence that the person at this Mac authenticated to approve a reply.
-//!
-//! It does not show that they read the reply: the system prompt displays only
-//! the caller's reason, and any process of this user can run the helper.
+//! The key that signs approvals. It never leaves the Secure Enclave of this Mac.
 //!
 //! Anything running as the same user can write mail that claims to be from the
-//! human, so an approval carries a signature that only the Secure Enclave can
-//! make, and only after Touch ID or the login password.
+//! person, so an approval carries a signature that is made only after Touch ID
+//! or the login password. It does not show that they read the question: any
+//! process of this user can start the helper, and the system prompt shows only
+//! the reason that process gave.
 
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 
+use crate::domain::approval::{PublicKey, Signed, Statement};
+
 const HELPER: &str = "pager-box-sign";
-const DOMAIN: &[u8] = b"pager-box approval v1";
 
-/// What one approval covers. Every field is signed, so an approval cannot be
-/// moved to another session or question, reworded, or passed off as recent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Approval {
-    pub recipient_session: String,
-    pub question_id: u64,
-    pub body: String,
-    pub signed_at_ms: u64,
-}
-
-impl Approval {
-    /// The signed bytes. Text is length-prefixed so that moving a character
-    /// from one field to the next never yields the same bytes.
-    fn signed_bytes(&self) -> Vec<u8> {
-        let mut out = DOMAIN.to_vec();
-        for text in [&self.recipient_session, &self.body] {
-            out.extend((text.len() as u64).to_be_bytes());
-            out.extend(text.as_bytes());
-        }
-        out.extend(self.question_id.to_be_bytes());
-        out.extend(self.signed_at_ms.to_be_bytes());
-        out
-    }
-}
+/// Held while the key is made.
+static MAKING: Mutex<()> = Mutex::new(());
 
 /// Checks a DER signature against an uncompressed P-256 public key.
-pub fn verify(approval: &Approval, public_key: &[u8], signature: &[u8]) -> Result<()> {
-    let verifier =
-        VerifyingKey::from_sec1_bytes(public_key).context("read the approval public key")?;
-    let signature = Signature::from_der(signature).context("read the approval signature")?;
+fn verify(statement: &Statement, key: &PublicKey, signature: &[u8]) -> Result<()> {
+    let verifier = VerifyingKey::from_sec1_bytes(&key.0).context("read the public key")?;
+    let signature = Signature::from_der(signature).context("read the signature")?;
     verifier
-        .verify(&approval.signed_bytes(), &signature)
-        .context("the signature does not match this approval")
+        .verify(&statement.bytes(), &signature)
+        .context("the signature does not match")
 }
 
 /// The Secure Enclave key of this Mac, reached through the bundled helper.
+#[derive(Clone, Debug)]
 pub struct Signer {
     helper: PathBuf,
     blob: PathBuf,
-    public_key: Vec<u8>,
 }
 
 impl Signer {
-    /// Opens the signer kept in `dir`, creating it the first time.
-    pub fn open(dir: &Path) -> Result<Self> {
-        let helper = std::env::current_exe()?.with_file_name(HELPER);
-        ensure!(
-            helper.is_file(),
-            "{HELPER} is missing: run the app that scripts/bundle.sh builds"
-        );
-        let (blob, public) = (dir.join("approval-signer"), dir.join("approval-signer.pub"));
-        if !blob.exists() {
-            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-            let made = Command::new(&helper)
-                .arg("create")
-                .args([&blob, &public])
-                .output()
-                .context("run the signing helper")?;
-            ensure!(
-                made.status.success(),
-                "create the approval signer: {}",
-                String::from_utf8_lossy(&made.stderr).trim()
-            );
-        }
-        let public_key = fs::read(&public).with_context(|| format!("read {}", public.display()))?;
-        Ok(Self {
-            helper,
-            blob,
-            public_key,
-        })
+    /// The signer kept in `folder`. Nothing is made until it is needed.
+    pub fn new(folder: &Path) -> Result<Self> {
+        Ok(Self::with_helper(
+            std::env::current_exe()?.with_file_name(HELPER),
+            folder,
+        ))
     }
 
-    /// Asks the person to authenticate and returns a verified signature.
-    /// Blocks until they answer.
-    pub fn sign(&self, approval: &Approval, reason: &str) -> Result<Vec<u8>> {
+    fn with_helper(helper: PathBuf, folder: &Path) -> Self {
+        Self {
+            helper,
+            blob: folder.join("approval-signer"),
+        }
+    }
+
+    /// The public half of the key, which is made the first time.
+    pub fn public_key(&self) -> Result<PublicKey> {
+        ensure!(
+            self.helper.is_file(),
+            "서명 프로그램 {HELPER}이 앱 안에 없습니다"
+        );
+        // Two callers would each make one, and the first would show a key that
+        // never signs.
+        let making = MAKING.lock();
+        if !self.blob.exists() {
+            if let Some(folder) = self.blob.parent() {
+                fs::create_dir_all(folder)
+                    .with_context(|| format!("{} 폴더를 만들지 못했습니다", folder.display()))?;
+            }
+            self.run("create").context("승인 키를 만들지 못했습니다")?;
+        }
+        drop(making);
+        let key = self.run("public");
+        Ok(PublicKey(key.context("승인 키를 읽지 못했습니다")?))
+    }
+
+    /// What the helper prints for `command`, which asks nobody.
+    fn run(&self, command: &str) -> Result<Vec<u8>> {
+        let ended = Command::new(&self.helper)
+            .arg(command)
+            .arg(&self.blob)
+            .output()?;
+        let said = String::from_utf8_lossy(&ended.stderr);
+        ensure!(ended.status.success(), "{}", said.trim());
+        Ok(ended.stdout)
+    }
+
+    /// Asks the person to authenticate for `reason`, and signs. Blocks until
+    /// they answer.
+    pub fn sign(&self, statement: &Statement, reason: &str) -> Result<Signed> {
+        let key = self.public_key()?;
         let mut child = Command::new(&self.helper)
             .arg("sign")
             .arg(&self.blob)
@@ -102,102 +99,82 @@ impl Signer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("run the signing helper")?;
+            .context("서명 프로그램을 실행하지 못했습니다")?;
         // Checked after the exit status: a helper that failed early closes its
         // input, and its own message says more than the broken pipe does.
         let written = child
             .stdin
             .take()
-            .context("open the signing helper's input")?
-            .write_all(&approval.signed_bytes());
+            .context("서명 프로그램에 쓰지 못했습니다")?
+            .write_all(&statement.bytes());
         let out = child.wait_with_output()?;
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
-        written.context("send the approval to the signing helper")?;
-        verify(approval, &self.public_key, &out.stdout)?;
-        Ok(out.stdout)
-    }
-
-    pub fn public_key(&self) -> &[u8] {
-        &self.public_key
+        written.context("서명 프로그램에 쓰지 못했습니다")?;
+        verify(statement, &key, &out.stdout).context("서명이 이 Mac의 키와 맞지 않습니다")?;
+        Ok(statement.signed(&out.stdout))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use p256::ecdsa::SigningKey;
-    use p256::ecdsa::signature::Signer as _;
+pub mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::domain::approval::Decision;
+    use crate::domain::approval::tests::{PUBLIC_KEY, SIGNATURE, decoded, example};
 
-    fn approval() -> Approval {
-        Approval {
-            recipient_session: "session-1".into(),
-            question_id: 12,
-            body: "네, 배포하세요".into(),
-            signed_at_ms: 1_000,
-        }
-    }
+    /// Signs like the helper of the app, with a key in a file and without
+    /// asking anybody. A file named `refuse` beside it is the person who
+    /// cancels.
+    const HELPER: &str = r#"#!/bin/sh
+case $1 in
+create) openssl ecparam -name prime256v1 -genkey -noout -out "$2" ;;
+public) openssl ec -in "$2" -pubout -outform DER 2>/dev/null | tail -c 65 ;;
+sign) [ -e "$(dirname "$0")/refuse" ] && { cat > /dev/null; echo "취소됨" >&2; exit 1; }
+    echo "$3" >> "$(dirname "$0")/reasons"
+    openssl dgst -sha256 -sign "$2" ;;
+esac
+"#;
 
-    fn signed(approval: &Approval) -> (Vec<u8>, Vec<u8>) {
-        let signer = SigningKey::from_slice(&[7; 32]).unwrap();
-        let signature: Signature = signer.sign(&approval.signed_bytes());
-        let public = signer.verifying_key().to_encoded_point(false);
-        (
-            public.as_bytes().to_vec(),
-            signature.to_der().as_bytes().to_vec(),
-        )
+    /// A signer whose files are in `folder`.
+    pub fn fake(folder: &Path) -> Signer {
+        let helper = folder.join("sign");
+        fs::write(&helper, HELPER).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        Signer::with_helper(helper, folder)
     }
 
     #[test]
-    fn accepts_the_approval_that_was_signed() {
-        let (public, signature) = signed(&approval());
-        verify(&approval(), &public, &signature).unwrap();
-    }
-
-    #[test]
-    fn rejects_an_approval_with_any_field_changed() {
-        let (public, signature) = signed(&approval());
-        let changed = [
-            Approval {
-                recipient_session: "session-2".into(),
-                ..approval()
-            },
-            Approval {
-                question_id: 13,
-                ..approval()
-            },
-            Approval {
-                body: "네, 삭제하세요".into(),
-                ..approval()
-            },
-            Approval {
-                signed_at_ms: 2_000,
-                ..approval()
-            },
-        ];
-        for other in changed {
-            assert!(verify(&other, &public, &signature).is_err(), "{other:?}");
+    fn takes_the_signature_of_pager_and_nothing_else() {
+        let (key, signature) = (PublicKey(decoded(PUBLIC_KEY)), decoded(SIGNATURE));
+        verify(&example(), &key, &signature).unwrap();
+        let mut others = [(); 5].map(|()| example());
+        others[0].question.id += 1;
+        others[1].asked.push(' ');
+        others[2].decision = Decision::Decline;
+        others[3].answer.push('.');
+        others[4].signed_at_ms += 1;
+        for other in others {
+            assert!(verify(&other, &key, &signature).is_err(), "{other:?}");
         }
     }
 
     #[test]
-    fn rejects_text_moved_between_fields() {
-        let (public, signature) = signed(&approval());
-        let moved = Approval {
-            recipient_session: "session-1네".into(),
-            body: ", 배포하세요".into(),
-            ..approval()
-        };
-        assert!(verify(&moved, &public, &signature).is_err());
-    }
+    fn signs_with_the_key_it_shows() {
+        let folder = tempfile::tempdir().unwrap();
+        let signer = fake(folder.path());
+        let other = signer.clone();
+        let meanwhile = std::thread::spawn(move || other.public_key().unwrap());
+        let key = signer.public_key().unwrap();
+        assert_eq!(meanwhile.join().unwrap(), key, "made once");
+        let signed = signer.sign(&example(), "이유").unwrap();
+        verify(&example(), &key, &decoded(&signed.signature)).unwrap();
+        assert_eq!(signed.signed_at_ms, example().signed_at_ms);
 
-    #[test]
-    fn rejects_another_signer() {
-        let (_, signature) = signed(&approval());
-        let other = SigningKey::from_slice(&[9; 32]).unwrap();
-        let public = other.verifying_key().to_encoded_point(false);
-        assert!(verify(&approval(), public.as_bytes(), &signature).is_err());
+        fs::write(folder.path().join("refuse"), "").unwrap();
+        let refused = signer.sign(&example(), "이유").unwrap_err();
+        assert_eq!(refused.to_string(), "취소됨");
     }
 }

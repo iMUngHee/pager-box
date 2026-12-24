@@ -1,5 +1,6 @@
 //! What the bar below an open mail offers to do.
 
+use crate::domain::approval::Decision;
 use crate::domain::surface::{self, Choice};
 use crate::domain::triage::Kind;
 
@@ -15,6 +16,8 @@ pub struct MainButton {
 pub enum Act {
     /// Sends a choice, the person's words, or both.
     Answer(Option<Choice>),
+    /// Signs a decision and sends it with the person's words.
+    Decide(Decision),
     /// Closes the mail without an answer.
     Acknowledge,
 }
@@ -25,6 +28,10 @@ pub struct Situation<'a> {
     /// Whether the sender has a name an answer can go to.
     pub can_answer: bool,
     pub words: &'a str,
+    /// Whether a signature of the person is asked for.
+    pub wants_approval: bool,
+    /// Whether a signature made now can count.
+    pub can_sign: bool,
     pub main_button: Option<MainButton>,
     /// Whether buttons inside the message answer.
     pub has_buttons: bool,
@@ -73,6 +80,8 @@ pub struct Offer {
     pub hint: Option<String>,
     /// Whether the person's words can also go without the choice.
     pub words_alone: bool,
+    /// Whether the person can also decline.
+    pub decline: bool,
 }
 
 pub fn offer(situation: Situation) -> Offer {
@@ -80,6 +89,8 @@ pub fn offer(situation: Situation) -> Offer {
         kind,
         can_answer,
         words,
+        wants_approval,
+        can_sign,
         main_button,
         has_buttons,
         pointed,
@@ -99,9 +110,21 @@ pub fn offer(situation: Situation) -> Offer {
         preview: None,
         hint: hint.map(Into::into),
         words_alone: false,
+        decline: false,
     };
     if !can_answer {
         return acknowledge(Some("보낸 세션에 이름이 없어 답장할 수 없습니다"));
+    }
+    if wants_approval {
+        let hint = "‘승인합니다’나 ‘거절합니다’에 쓴 글을 붙여, 본인 확인 뒤에 서명해 보냅니다";
+        return Offer {
+            label: Decision::Approve.label().into(),
+            act: can_sign.then_some(Act::Decide(Decision::Approve)),
+            preview: None,
+            hint: can_sign.then(|| hint.into()),
+            words_alone: has_words,
+            decline: can_sign,
+        };
     }
     if let Some(MainButton { label, choice }) = main_button {
         return match choice {
@@ -111,6 +134,7 @@ pub fn offer(situation: Situation) -> Offer {
                 act: Some(Act::Answer(Some(choice))),
                 hint: None,
                 words_alone: has_words,
+                decline: false,
             },
             Err(missing) if has_words => Offer {
                 label: "글만 보내기".into(),
@@ -118,6 +142,7 @@ pub fn offer(situation: Situation) -> Offer {
                 preview: Some(Preview::AsWritten),
                 hint: Some(missing),
                 words_alone: false,
+                decline: false,
             },
             Err(missing) => Offer {
                 label,
@@ -125,6 +150,7 @@ pub fn offer(situation: Situation) -> Offer {
                 preview: None,
                 hint: Some(missing),
                 words_alone: false,
+                decline: false,
             },
         };
     }
@@ -150,6 +176,7 @@ pub fn offer(situation: Situation) -> Offer {
         },
         hint,
         words_alone: false,
+        decline: false,
     }
 }
 
@@ -163,11 +190,28 @@ mod tests {
             kind: Kind::Question,
             can_answer: true,
             words,
+            wants_approval: false,
+            can_sign: false,
             main_button: None,
             has_buttons: false,
             pointed: None,
             failed: false,
         }
+    }
+
+    #[test]
+    fn a_question_for_approval_is_decided_or_answered_in_words() {
+        let asks = |words, can_sign| Situation {
+            wants_approval: true,
+            can_sign,
+            ..asked(words)
+        };
+        let ready = offer(asks("", true));
+        assert_eq!(ready.act, Some(Act::Decide(Decision::Approve)));
+        assert!(ready.decline && !ready.words_alone);
+        let unknown = offer(asks("왜요?", false));
+        assert_eq!(unknown.act, None, "it would count for nothing");
+        assert!(!unknown.decline && unknown.words_alone);
     }
 
     fn button(choice: Result<Choice, String>) -> Option<MainButton> {

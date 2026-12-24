@@ -1,5 +1,6 @@
 //! The pager CLI, which is the app's only way to messages.
 
+use std::borrow::Cow;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -9,7 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 
-use crate::domain::message::{INBOX_NAME, Message, Reply};
+use crate::domain::approval::Verdict;
+use crate::domain::message::{INBOX_NAME, Message, Origin, Reply};
 
 /// pager waits up to 20 s for a busy database and 5 s to wake the recipient.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -26,7 +28,11 @@ const HOLDER_CHANGED: i32 = 4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sent {
     /// pager has it. The notes say when nothing will read it soon.
-    Stored { notes: Vec<String> },
+    Stored {
+        notes: Vec<String>,
+        /// What a signed answer is worth.
+        verdict: Option<Verdict>,
+    },
     /// Another session took over the sender's name, so nothing was stored.
     HolderChanged,
     /// pager stored nothing, for this reason.
@@ -157,25 +163,35 @@ impl Pager {
         }
     }
 
+    /// What pager says about the keys whose approvals count on this machine.
+    /// Fails when there are none. pager 0.14 and later can.
+    pub fn approval_keys(&self) -> Result<String> {
+        let output = self.run(&["approval"])?;
+        Ok(String::from_utf8_lossy(&output).into_owned())
+    }
+
     pub fn send(&self, reply: &Reply) -> Sent {
         #[derive(Deserialize)]
         struct Stored {
             notes: Vec<String>,
+            approval: Option<String>,
+            approval_reason: Option<String>,
         }
 
-        let finished = match self.finish(
-            &send_args(&self.session, reply),
-            Stdio::null(),
-            self.time_limit,
-        ) {
+        let args = send_args(&self.session, reply);
+        let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+        let finished = match self.finish(&args, Stdio::null(), self.time_limit) {
             Ok(Some(finished)) => finished,
             Ok(None) => return Sent::Unknown(self.timed_out()),
             Err(error) => return Sent::Refused(format!("{error:#}")),
         };
         // pager prints the message once it is stored, even when it then fails.
         if let Ok(stored) = serde_json::from_slice::<Stored>(&finished.stdout) {
+            let (state, reason) = (stored.approval, stored.approval_reason);
+            let verdict = || Verdict::read(state.as_deref(), reason.as_deref());
             return Sent::Stored {
                 notes: stored.notes,
+                verdict: reply.signed.as_ref().map(|_| verdict()),
             };
         }
         let said = reason(&finished.stderr);
@@ -264,8 +280,8 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     receiver
 }
 
-fn send_args<'a>(session: &'a str, reply: &'a Reply) -> Vec<&'a str> {
-    let mut args = vec![
+fn send_args<'a>(session: &'a str, reply: &'a Reply) -> Vec<Cow<'a, str>> {
+    let mut args: Vec<Cow<str>> = [
         "send",
         "--human",
         "--json",
@@ -273,12 +289,22 @@ fn send_args<'a>(session: &'a str, reply: &'a Reply) -> Vec<&'a str> {
         session,
         "--event",
         &reply.event,
-    ];
+    ]
+    .map(Cow::from)
+    .to_vec();
     if let Some(holder) = &reply.expect_session {
-        args.extend(["--expect-session", holder]);
+        args.extend(["--expect-session", holder].map(Cow::from));
+    }
+    if let Some(Origin { store, id }) = &reply.question {
+        args.extend(["--in-reply-to".into(), format!("{store}/{id}").into()]);
+    }
+    if let Some(signed) = &reply.signed {
+        args.extend(["--decision", signed.decision.word()].map(Cow::from));
+        args.extend(["--signed-at".into(), signed.signed_at_ms.to_string().into()]);
+        args.extend(["--signature", &signed.signature].map(Cow::from));
     }
     // Whoever holds a name chose it, so it can look like an option too.
-    args.extend(["--", &reply.to, &reply.body]);
+    args.extend(["--", &reply.to, &reply.body].map(Cow::from));
     args
 }
 
@@ -298,6 +324,7 @@ pub mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::domain::approval::{Decision, Signed};
     use crate::domain::message::tests::{message, reply};
 
     /// A pager whose program is `script`, kept in the returned folder.
@@ -361,7 +388,7 @@ pub mod tests {
             ..message("q")
         };
         let reply = Reply::new(&odd, "e1".into(), "ok".into()).unwrap();
-        assert!(send_args("s", &reply).ends_with(&["--", "--label=x", "ok"]));
+        assert!(send_args("s", &reply).ends_with(&["--", "--label=x", "ok"].map(Cow::from)));
     }
 
     #[test]
@@ -372,7 +399,35 @@ pub mod tests {
             ..message("q")
         };
         let reply = Reply::new(&remote, "e1".into(), "ok".into()).unwrap();
-        assert!(!send_args("s", &reply).contains(&"--expect-session"));
+        assert!(!send_args("s", &reply).contains(&Cow::from("--expect-session")));
+    }
+
+    #[test]
+    fn a_decision_goes_with_its_signature() {
+        let asks = Message {
+            approval_wanted: true,
+            ..message("q")
+        };
+        let mut reply = Reply::new(&asks, "e1".into(), "네\r\n좋아요".into()).unwrap();
+        let ends = |reply: &Reply, end: &str| send_args("s", reply).join(" ").ends_with(end);
+        assert!(ends(&reply, " s1 --in-reply-to here/7 -- wede 네\n좋아요"));
+        reply.signed = Some(Signed {
+            decision: Decision::Decline,
+            signed_at_ms: 5,
+            signature: "c2ln".into(),
+        });
+        let end = "--decision decline --signed-at 5 --signature c2ln -- wede 네\n좋아요";
+        assert!(ends(&reply, end));
+
+        let printed = r#"echo '{"id":2,"notes":[],"approval":"approved","approval_reason":null}'"#;
+        let (_dir, pager) = fake(printed);
+        let verdict = |sent| match sent {
+            Sent::Stored { verdict, .. } => verdict,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(verdict(pager.send(&reply)), Some(Verdict::Counts));
+        reply.signed = None;
+        assert_eq!(verdict(pager.send(&reply)), None, "nobody decided");
     }
 
     #[test]
@@ -433,7 +488,13 @@ printf '"}]'"#,
         for script in [gone.to_owned(), format!("{gone}; exit 1")] {
             let (_dir, pager) = fake(&script);
             let notes = notes.clone();
-            assert_eq!(pager.send(&reply("ok")), Sent::Stored { notes });
+            assert_eq!(
+                pager.send(&reply("ok")),
+                Sent::Stored {
+                    notes,
+                    verdict: None
+                }
+            );
         }
     }
 

@@ -3,6 +3,8 @@
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::domain::approval::{self, Signed};
+
 /// The name sessions send to.
 pub const INBOX_NAME: &str = "me";
 
@@ -34,6 +36,10 @@ pub struct Message {
     pub reply_session: Option<String>,
     /// The machine the message came from, or `None` for this one.
     pub src_peer: Option<String>,
+    /// Whether the sender asks for a signed answer. A pager older than 0.14
+    /// does not say.
+    #[serde(default)]
+    pub approval_wanted: bool,
     pub body: String,
 }
 
@@ -70,6 +76,12 @@ pub struct Reply {
     pub to: String,
     pub expect_session: Option<String>,
     pub body: String,
+    /// The question that asked for approval, when this answers one.
+    #[serde(default)]
+    pub question: Option<Origin>,
+    /// The person's decision on it, unless they only wrote something.
+    #[serde(default)]
+    pub signed: Option<Signed>,
 }
 
 impl Reply {
@@ -84,11 +96,17 @@ impl Reply {
             None => message.reply_session.clone(),
             Some(_) => None,
         };
+        let question = message.approval_wanted.then(|| message.origin.clone());
         Ok(Self {
             event,
             to,
             expect_session,
-            body,
+            body: match question {
+                Some(_) => approval::plain(&body),
+                None => body,
+            },
+            question,
+            signed: None,
         })
     }
 }
@@ -111,6 +129,7 @@ pub mod tests {
             reply_to: Some("wede".into()),
             reply_session: Some("s1".into()),
             src_peer: None,
+            approval_wanted: false,
             body: body.into(),
         }
     }

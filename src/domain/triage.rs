@@ -6,6 +6,7 @@ use std::rc::Rc;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use crate::domain::approval;
 use crate::domain::message::{Message, Origin};
 use crate::domain::surface::{Surface, split_body};
 
@@ -47,7 +48,12 @@ pub struct Mail {
 
 impl Mail {
     pub fn new(message: Message) -> Self {
-        let (text, block) = split_body(&message.body);
+        // What the person signs is the body as it was sent, so nothing of it is
+        // drawn as something else.
+        let (text, block) = match message.approval_wanted {
+            true => (approval::visible(&message.body), None),
+            false => split_body(&message.body),
+        };
         let (surface, unreadable) = match block.map(|block| Surface::parse(&block)) {
             Some(Ok(surface)) => (Some(surface), None),
             Some(Err(error)) => (None, Some(format!("{error:#}"))),
@@ -57,7 +63,8 @@ impl Mail {
         // notices costs more than a notice among the questions, so everything
         // it does not mark as a report is a question.
         let reports = matches!(message.event_kind.as_str(), "result" | "release");
-        let asks = unreadable.is_some()
+        let asks = message.approval_wanted
+            || unreadable.is_some()
             || surface
                 .as_ref()
                 .is_some_and(|surface| !surface.answering_buttons().is_empty());
@@ -67,9 +74,15 @@ impl Mail {
             Kind::Question
         };
 
-        let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
+        let start = if message.approval_wanted {
+            text.trim_start()
+        } else {
+            &text
+        };
+        let (first, rest) = start.split_once('\n').unwrap_or((start, ""));
         let first = without_marks(first.trim_start_matches('#').trim());
-        let short = !first.is_empty() && first.chars().count() <= MAX_HEADING;
+        let short =
+            !message.approval_wanted && !first.is_empty() && first.chars().count() <= MAX_HEADING;
         let title = Some(first.clone())
             .filter(|first| !first.is_empty())
             .or_else(|| surface.as_ref()?.first_text())
@@ -145,6 +158,20 @@ mod tests {
             event_kind: event_kind.into(),
             ..message(body)
         })
+    }
+
+    #[test]
+    fn what_is_approved_is_shown_as_it_was_sent() {
+        let body = "# **지울까요?**\u{202e}\n```a2ui\n[]\n```";
+        let mail = Mail::new(Message {
+            approval_wanted: true,
+            event_kind: "result".into(),
+            ..message(body)
+        });
+        assert_eq!(mail.kind, Kind::Question);
+        assert_eq!(mail.text, body.replace('\u{202e}', "‹U+202E›"));
+        assert!(mail.heading.is_none() && mail.surface.is_none());
+        assert_eq!(mail.title, "지울까요?‹U+202E›");
     }
 
     #[test]

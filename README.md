@@ -10,13 +10,14 @@ between coding-agent sessions; pager-box gives the person running them an inbox.
   it is sent.
 - Past mail of 30 days is grouped by session and shows what you answered. Search covers
   the inbox and past mail.
+- A session can ask for an approval that you sign with Touch ID. pager 0.14 checks it.
 - An answer is stored once, even if the app or pager is stopped halfway.
 
 Early work: it is built from source, without an installer. The interface is Korean.
 
 ## Run
 
-Needs macOS 13 or later, Rust, the Xcode Command Line Tools, and pager 0.9 or later, better 0.12, in
+Needs macOS 13 or later, Rust, the Xcode Command Line Tools, and pager 0.9 or later, better 0.14, in
 `~/.local/bin` or on `PATH`.
 
 ```sh
@@ -57,6 +58,7 @@ The app keeps these in `~/Library/Application Support/pager-box/`, readable only
 account:
 
 - `outbox-*.json`: answers on their way, until pager has them.
+- `approval-signer`: the key that signs approvals, wrapped so that only this Mac can use it.
 - `record-*.jsonl`: what you answered or closed; entries are deleted after 30 days,
   or later when you took the mail back into the inbox. The text of an answer is kept as it
   was sent, with everything the button of the message put in it. Past mail itself stays in

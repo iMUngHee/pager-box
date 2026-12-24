@@ -967,6 +967,7 @@ mod tests {
                 event: "e".into(),
                 body: "b".into(),
                 data,
+                decision: None,
             },
         };
         let chose = entry(Some(json!({"pick": ["b"]})));

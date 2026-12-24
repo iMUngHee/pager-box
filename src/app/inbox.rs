@@ -9,11 +9,13 @@ use anyhow::Result;
 use gpui_kit::*;
 use jiff::Timestamp;
 
+use crate::domain::approval::{Decision, PublicKey, Statement, Verdict};
 use crate::domain::message::{INBOX_NAME, Message, Origin, Reply};
 use crate::domain::outcome::{Entry, Outcome};
 use crate::domain::past::{self, Past};
 use crate::domain::surface::{self, Choice};
 use crate::domain::triage::{Kind, Mail};
+use crate::store::approval::Signer;
 use crate::store::outbox::{Outbox, Outgoing};
 use crate::store::pager::{Pager, Sent, Waited};
 use crate::store::record::Record;
@@ -43,6 +45,12 @@ pub enum Announcement {
         to: String,
         reason: String,
     },
+    /// The answer went, but the session was told that it decides nothing.
+    NotAccepted {
+        origin: Origin,
+        to: String,
+        reason: String,
+    },
 }
 
 impl EventEmitter<Announcement> for Inbox {}
@@ -53,9 +61,18 @@ pub enum Progress {
     /// It can be answered or acknowledged.
     Open,
     Busy,
+    /// The person is asked who they are, to sign a decision.
+    Signing,
     /// pager did not say whether it has the answer. It is asked again with the
     /// same answer, so another cannot be written meanwhile.
     Unknown,
+}
+
+/// The key that signs, and whether its approvals count on this Mac.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnKey {
+    pub public: PublicKey,
+    pub is_registered: bool,
 }
 
 /// Where the inbox keeps what must outlive the app.
@@ -67,6 +84,9 @@ pub struct Files {
 pub struct Inbox {
     pager: Pager,
     root: PathBuf,
+    signer: Signer,
+    /// Unknown until a question for approval is opened.
+    own_key: Option<Result<OwnKey, SharedString>>,
     outbox: Outbox,
     record: Record,
     /// The unread mail and what was taken back, newest first.
@@ -79,6 +99,8 @@ pub struct Inbox {
     closed_with: HashMap<Origin, Vec<Origin>>,
     /// The mail a pager command is running for.
     running: HashSet<Origin>,
+    /// The mail whose decision is being signed. It is in `running` too.
+    signing: HashSet<Origin>,
     /// Mail that is finished here. A listing begun earlier still names it.
     finished: HashSet<Origin>,
     /// The mail the person has opened.
@@ -109,13 +131,23 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    pub fn new(pager: Pager, root: PathBuf, files: Files, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        pager: Pager,
+        root: PathBuf,
+        signer: Signer,
+        files: Files,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (outbox, unsent) = Outbox::open(files.outbox);
         let (record, forgotten) = Record::open(files.record, Timestamp::now());
         let damaged: Vec<String> = unsent.into_iter().chain(forgotten).collect();
         // The drafts of an earlier run of the app are gone, except for these.
         let written = outbox.outgoing().iter().map(|out| {
-            let (words, _) = surface::split_body(&out.reply.body);
+            let body = &out.reply.body;
+            let words = match &out.reply.signed {
+                Some(signed) => signed.decision.words(body).to_owned(),
+                None => surface::split_body(body).0,
+            };
             (out.origin.clone(), words)
         });
         let words = written.collect();
@@ -160,6 +192,8 @@ impl Inbox {
         Self {
             pager,
             root,
+            signer,
+            own_key: None,
             outbox,
             record,
             mails: Vec::new(),
@@ -167,6 +201,7 @@ impl Inbox {
             problems: HashMap::new(),
             closed_with: HashMap::new(),
             running: HashSet::new(),
+            signing: HashSet::new(),
             finished: HashSet::new(),
             seen: HashSet::new(),
             listed_once: false,
@@ -202,7 +237,9 @@ impl Inbox {
     }
 
     pub fn progress(&self, origin: &Origin) -> Progress {
-        if self.running.contains(origin) {
+        if self.signing.contains(origin) {
+            Progress::Signing
+        } else if self.running.contains(origin) {
             Progress::Busy
         } else if self.outbox.get(origin).is_some() {
             Progress::Unknown
@@ -304,7 +341,11 @@ impl Inbox {
         Kind::ALL
             .into_iter()
             .flat_map(|kind| self.of_kind(kind))
-            .any(|mail| self.progress(mail.origin()) == Progress::Open && self.has_draft(mail))
+            .any(|mail| {
+                // A decision is on disk only once it is signed.
+                let progress = self.progress(mail.origin());
+                matches!(progress, Progress::Open | Progress::Signing) && self.has_draft(mail)
+            })
     }
 
     pub fn write(&mut self, origin: &Origin, words: String, cx: &mut Context<Self>) {
@@ -346,6 +387,21 @@ impl Inbox {
             data,
             stored: false,
         });
+        let is_sent = self.dispatch(origin, outgoing, cx);
+        if is_sent && !rest.is_empty() {
+            self.closed_with.insert(origin.clone(), rest.to_vec());
+        }
+        is_sent
+    }
+
+    /// Records an answer to `origin` and sends it. Returns whether it is on its
+    /// way.
+    fn dispatch(
+        &mut self,
+        origin: &Origin,
+        outgoing: Result<Outgoing>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let recorded = outgoing.and_then(|outgoing| {
             self.outbox.add(outgoing.clone())?;
             Ok(outgoing)
@@ -353,9 +409,6 @@ impl Inbox {
         match recorded {
             Ok(outgoing) => {
                 self.problems.remove(origin);
-                if !rest.is_empty() {
-                    self.closed_with.insert(origin.clone(), rest.to_vec());
-                }
                 self.deliver(outgoing, true, cx);
                 true
             }
@@ -364,6 +417,113 @@ impl Inbox {
                 false
             }
         }
+    }
+
+    /// The key that signs, once [`Self::check_key`] found it, or why it cannot
+    /// be used.
+    pub fn own_key(&self) -> Option<&Result<OwnKey, SharedString>> {
+        self.own_key.as_ref()
+    }
+
+    /// Whether a decision on `mail` can count. Only the machine it came from
+    /// knows for mail of another one.
+    pub fn can_sign(&self, mail: &Mail) -> bool {
+        let is_remote = mail.message.src_peer.is_some();
+        matches!(&self.own_key, Some(Ok(known)) if known.is_registered || is_remote)
+    }
+
+    /// Finds the key and whether pager takes it. The person registers it
+    /// outside the app, so this is asked again whenever it may have changed.
+    pub fn check_key(&self, cx: &mut Context<Self>) {
+        let (signer, pager) = (self.signer.clone(), self.pager.clone());
+        let checked = cx.background_executor().spawn(async move {
+            let public = signer.public_key()?;
+            // Without a key file pager fails, and nothing counts.
+            let keys = pager.approval_keys().unwrap_or_default();
+            let fingerprint = public.fingerprint();
+            Ok::<_, anyhow::Error>(OwnKey {
+                is_registered: keys.split_whitespace().any(|word| word == fingerprint),
+                public,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let checked = checked.await;
+            // Fails only when the app is shutting down.
+            let _ = this.update(cx, |this, cx| {
+                this.own_key = Some(checked.map_err(|error| format!("{error:#}").into()));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Has the person sign `decision` on the mail `origin`, and sends it with
+    /// what they wrote. Returns whether they are being asked.
+    pub fn decide(&mut self, origin: &Origin, decision: Decision, cx: &mut Context<Self>) -> bool {
+        let Some(mail) = self.mail(origin) else {
+            return false;
+        };
+        let message = &mail.message;
+        if !message.approval_wanted
+            || !self.can_sign(mail)
+            || self.progress(origin) != Progress::Open
+        {
+            return false;
+        }
+        let answer = decision.answer(self.words(origin));
+        let mut reply = match Reply::new(message, new_event(message.id), answer) {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.fail(origin, format!("보내지 않았습니다: {error:#}"), cx);
+                return false;
+            }
+        };
+        let statement = Statement {
+            question: origin.clone(),
+            asked: message.body.clone(),
+            decision,
+            answer: reply.body.clone(),
+            signed_at_ms: Timestamp::now().as_millisecond(),
+        };
+        let (id, origin) = (message.id, origin.clone());
+        let reason = decision.reason(&mail.title);
+        self.problems.remove(&origin);
+        self.running.insert(origin.clone());
+        self.signing.insert(origin.clone());
+        cx.notify();
+        let signer = self.signer.clone();
+        let signed = cx
+            .background_executor()
+            .spawn(async move { signer.sign(&statement, &reason) });
+        cx.spawn(async move |this, cx| {
+            let signed = signed.await;
+            // Fails only when the app is shutting down.
+            let _ = this.update(cx, |this, cx| {
+                this.running.remove(&origin);
+                this.signing.remove(&origin);
+                match signed {
+                    Ok(signed) => {
+                        reply.signed = Some(signed);
+                        let outgoing = Outgoing {
+                            origin: origin.clone(),
+                            message: id,
+                            reply,
+                            data: None,
+                            stored: false,
+                        };
+                        this.dispatch(&origin, Ok(outgoing), cx);
+                    }
+                    // The person is at the window, and may have cancelled.
+                    Err(error) => {
+                        let problem = format!("서명하지 않아 보내지 않았습니다: {error:#}");
+                        this.problems.insert(origin, problem.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     /// Stops asking pager about an answer it may have, and gives the draft
@@ -648,8 +808,11 @@ impl Inbox {
                 continue;
             }
             if let Some(mut mail) = known.remove(&message.origin) {
-                // Where an answer goes changes with the sender's name.
-                mail.message = message;
+                // Where an answer goes changes with the sender's name. The text
+                // stays the one on screen, because that is what gets signed.
+                let shown = std::mem::replace(&mut mail.message, message);
+                mail.message.body = shown.body;
+                mail.message.approval_wanted = shown.approval_wanted;
                 self.mails.push(mail);
                 continue;
             }
@@ -750,8 +913,36 @@ impl Inbox {
             sent => sent,
         };
         let reason = match sent {
-            Sent::Stored { notes } => {
-                self.status = stored_status(to, &notes).into();
+            Sent::Stored {
+                verdict: Some(Verdict::Worthless(why)),
+                ..
+            } => {
+                // The session waits for a decision that counts.
+                self.running.remove(origin);
+                self.take_back(origin);
+                let problem = format!("답은 갔지만 승인이나 거절로 인정되지 않았습니다: {why}");
+                self.problems.insert(origin.clone(), problem.into());
+                cx.emit(Announcement::NotAccepted {
+                    origin: origin.clone(),
+                    to: to.to_owned(),
+                    reason: why,
+                });
+                self.check_key(cx);
+                cx.notify();
+                return false;
+            }
+            Sent::Stored { notes, verdict } => {
+                let asked = |out: &Outgoing| out.reply.question.is_some();
+                let mut status = stored_status(to, &notes);
+                status.push_str(match verdict {
+                    None if self.outbox.get(origin).is_some_and(asked) => {
+                        ". 서명하지 않아 승인이나 거절로 인정되지 않습니다"
+                    }
+                    Some(Verdict::Counts) => ". pager가 서명을 확인했습니다",
+                    Some(Verdict::Later) => ". 서명은 받는 기기가 확인합니다",
+                    Some(Verdict::Worthless(_)) | None => "",
+                });
+                self.status = status.into();
                 self.answered += 1;
                 // Before the outbox forgets the answer, so that a crash in
                 // between only records it again.
@@ -760,6 +951,7 @@ impl Inbox {
                         event: out.reply.event,
                         body: out.reply.body,
                         data: out.data,
+                        decision: out.reply.signed.map(|signed| signed.decision),
                     };
                     self.note(std::slice::from_ref(origin), &outcome);
                 }
@@ -859,14 +1051,25 @@ fn register_problem(error: &anyhow::Error, session: &str) -> String {
 }
 
 fn stored_status(to: &str, notes: &[String]) -> String {
+    // The caller says it in the words of the app.
+    let is_verdict = |note: &&String| note.contains("judged on arrival");
+    let notes: Vec<&String> = notes.iter().filter(|note| !is_verdict(note)).collect();
     // pager's words for a recipient whose session ended or never was.
-    let unread = |note: &String| note.contains("session is gone") || note.contains("nothing holds");
+    let unread =
+        |note: &&String| note.contains("session is gone") || note.contains("nothing holds");
     if notes.iter().any(unread) {
         format!("{to}에게 남겼지만, 지금은 읽을 세션이 없습니다")
     } else if notes.is_empty() {
         format!("{to}에게 보냈습니다")
     } else {
-        format!("{to}에게 보냈습니다 ({})", notes.join(" "))
+        format!(
+            "{to}에게 보냈습니다 ({})",
+            notes
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
     }
 }
 
@@ -890,10 +1093,12 @@ pub mod tests {
     use super::{
         Announcement, Files, Inbox, Progress, announce, new_event, register_problem, stored_status,
     };
+    use crate::domain::approval::Decision;
     use crate::domain::message::{Origin, Reply};
     use crate::domain::outcome::{Entry, Outcome};
     use crate::domain::surface::tests::{COMPARE, find};
     use crate::domain::triage::Kind;
+    use crate::store::approval::tests::fake as fake_signer;
     use crate::store::outbox::{Outbox, Outgoing};
     use crate::store::pager::Pager;
     use crate::store::pager::tests::fake;
@@ -914,10 +1119,13 @@ ls) echo "$*" >> "$dir/listed"
       session=s; [ -e "$dir/apart" ] && session=s$id
       to='"a"'; [ -e "$dir/deaf" ] && to=null
       body="\"mail $id\""; [ -e "$dir/body-$id" ] && body=$(cat "$dir/body-$id")
-      printf '%s{"id":%s,"origin_store":"o","origin_id":%s,"sender_label":"a","created_at":"2026-12-23T06:48:31.413Z","state":"%s","event_kind":"%s","reply_to":%s,"reply_session":"%s","src_peer":null,"body":%s}' "$sep" $id $id $state $kind "$to" $session "$body"
+      asks=false; [ -e "$dir/asks" ] && asks=true
+      printf '%s{"approval_wanted":%s,"id":%s,"origin_store":"o","origin_id":%s,"sender_label":"a","created_at":"2026-12-23T06:48:31.413Z","state":"%s","event_kind":"%s","reply_to":%s,"reply_session":"%s","src_peer":null,"body":%s}' "$sep" $asks $id $id $state $kind "$to" $session "$body"
       sep=','
     done; printf ']'
     [ -e "$dir/more" ] && { rm "$dir/more"; echo $(($(cat "$dir/count") + 1)) > "$dir/count"; }; exit 0 ;;
+approval) [ -e "$dir/registered" ] || { echo "pager: no key" >&2; exit 1; }
+    echo "file: x"; echo "key:  SHA256:$("$dir/sign" public "$dir/approval-signer" | openssl dgst -sha256 -binary | openssl base64 | tr -d =) me" ;;
 wait) echo "$3" >> "$dir/waits"
     [ -e "$dir/old" ] && exit 1
     [ -e "$dir/quiet" ] && { rm "$dir/quiet"; echo timeout; exit 0; }
@@ -935,7 +1143,9 @@ send) echo "$*" >> "$dir/sent"
     [ -e "$dir/killed" ] && kill -9 $$
     [ -e "$dir/taken" ] && exit 4
     [ -e "$dir/refused" ] && { echo "pager: too long" >&2; exit 1; }
-    echo '{"id":9,"to":"a","existing":false,"notes":[]}' ;;
+    verdict=null; judged=''
+    [ -e "$dir/verdict" ] && { verdict="\"$(cat "$dir/verdict")\""; judged='"note: this answer was judged on arrival"'; }
+    echo '{"id":9,"to":"a","existing":false,"notes":['"$judged"'],"approval":'"$verdict"'}' ;;
 esac"#;
 
     pub struct Fixture {
@@ -1001,7 +1211,8 @@ esac"#;
                     outbox: self.path("outbox.json"),
                     record: self.path("record.jsonl"),
                 };
-                Inbox::new(self.pager.clone(), Path::new("/").into(), files, cx)
+                let signer = fake_signer(self.dir.path());
+                Inbox::new(self.pager.clone(), Path::new("/").into(), signer, files, cx)
             });
             let heard = self.heard.clone();
             cx.update(|cx| {
@@ -1052,6 +1263,133 @@ esac"#;
         });
         cx.run_until_parked();
         assert_eq!(ids(&inbox, cx), [1]);
+    }
+
+    /// An inbox with one question for approval, whose key pager knows.
+    fn asked_for_approval(fixture: &Fixture, cx: &mut TestAppContext) -> Entity<Inbox> {
+        fixture.on("asks");
+        fixture.on("registered");
+        let inbox = fixture.start(cx);
+        inbox.update(cx, |inbox, cx| inbox.check_key(cx));
+        cx.run_until_parked();
+        inbox
+    }
+
+    fn decide(inbox: &Entity<Inbox>, decision: Decision, cx: &mut TestAppContext) -> bool {
+        let asked = inbox.update(cx, |inbox, cx| inbox.decide(&origin(1), decision, cx));
+        cx.run_until_parked();
+        asked
+    }
+
+    #[gpui_kit::test]
+    fn a_decision_is_signed_and_sent(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = asked_for_approval(&fixture, cx);
+        std::fs::write(fixture.path("verdict"), "approved").unwrap();
+        inbox.update(cx, |inbox, cx| {
+            inbox.write(&origin(1), "18시 이후에".into(), cx);
+            assert!(inbox.decide(&origin(1), Decision::Approve, cx));
+            assert_eq!(inbox.progress(&origin(1)), Progress::Signing);
+            assert!(inbox.has_unsent_drafts(), "it is not on disk yet");
+            assert!(
+                !inbox.decide(&origin(1), Decision::Decline, cx),
+                "one at a time"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(ids(&inbox, cx), [0; 0]);
+        inbox.read_with(cx, |inbox, _| {
+            let status = inbox.status().as_ref();
+            assert_eq!(status, "a에게 보냈습니다. pager가 서명을 확인했습니다");
+        });
+        let sent = fixture.sent().join("\n");
+        assert!(sent.contains("--in-reply-to o/1 --decision approve --signed-at 1"));
+        assert!(sent.ends_with("-- a 승인합니다\n\n18시 이후에"), "{sent}");
+        assert!(fixture.lines("reasons")[0].contains("mail 1"));
+    }
+
+    #[gpui_kit::test]
+    fn a_decision_that_does_not_count_leaves_the_question(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = asked_for_approval(&fixture, cx);
+        inbox.update(cx, |inbox, cx| inbox.write(&origin(1), "네".into(), cx));
+        for (word, said) in [("late", "한 시간"), ("repeated", "이미 결정한")] {
+            std::fs::write(fixture.path("verdict"), word).unwrap();
+            assert!(decide(&inbox, Decision::Decline, cx));
+            poll(cx);
+            inbox.read_with(cx, |inbox, _| {
+                assert!(inbox.problem(&origin(1)).unwrap().contains(said));
+                assert_eq!(inbox.progress(&origin(1)), Progress::Open);
+                assert_eq!(inbox.words(&origin(1)), "네");
+                assert!(inbox.outcomes(&origin(1)).is_empty());
+            });
+        }
+        assert!(!fixture.path("read-1").exists());
+        let heard = fixture.heard.borrow();
+        assert!(matches!(
+            heard.last(),
+            Some(Announcement::NotAccepted { .. })
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn what_is_signed_is_what_is_on_screen(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        fixture.body(1, "빌드 폴더를 비울까요?");
+        let inbox = asked_for_approval(&fixture, cx);
+        // Any process of the person can write into the store of pager.
+        fixture.body(1, "운영 테이블을 지울까요?");
+        inbox.update(cx, |inbox, cx| inbox.refresh(cx)).detach();
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| {
+            let mail = &inbox.mails()[0];
+            assert_eq!(mail.message.body, "빌드 폴더를 비울까요?");
+            assert_eq!(mail.message.body, mail.text);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn nothing_goes_without_a_signature(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = asked_for_approval(&fixture, cx);
+        fixture.on("refuse");
+        assert!(decide(&inbox, Decision::Approve, cx));
+        inbox.read_with(cx, |inbox, _| {
+            assert!(inbox.problem(&origin(1)).unwrap().contains("취소됨"));
+            assert_eq!(inbox.progress(&origin(1)), Progress::Open);
+        });
+        fixture.off("refuse");
+        fixture.off("registered");
+        inbox.update(cx, |inbox, cx| inbox.check_key(cx));
+        cx.run_until_parked();
+        assert!(!decide(&inbox, Decision::Approve, cx), "it would not count");
+        assert!(fixture.sent().is_empty());
+        assert!(reply(&inbox, 1, "왜요?", cx), "words need no signature");
+        assert!(fixture.sent()[0].ends_with("--in-reply-to o/1 -- a 왜요?"));
+        inbox.read_with(cx, |inbox, _| {
+            assert!(inbox.status().contains("서명하지 않아"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_decision_goes_again_with_the_same_signature(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let inbox = asked_for_approval(&fixture, cx);
+        fixture.on("killed");
+        inbox.update(cx, |inbox, cx| inbox.write(&origin(1), "네".into(), cx));
+        assert!(decide(&inbox, Decision::Approve, cx));
+        drop(inbox);
+        let inbox = fixture.start(cx);
+        inbox.read_with(cx, |inbox, _| assert_eq!(inbox.words(&origin(1)), "네"));
+        fixture.off("killed");
+        poll(cx);
+        let sent = fixture.sent().join("\n");
+        let sent: Vec<&str> = sent.split("send ").filter(|it| !it.is_empty()).collect();
+        assert!(sent.len() >= 2);
+        assert!(
+            sent.iter().all(|it| it.trim() == sent[0].trim()),
+            "{sent:?}"
+        );
     }
 
     #[gpui_kit::test]
@@ -1170,6 +1508,8 @@ esac"#;
                 to: "a".into(),
                 expect_session: None,
                 body: "네".into(),
+                question: None,
+                signed: None,
             };
             let outgoing = Outgoing {
                 origin: origin(1),

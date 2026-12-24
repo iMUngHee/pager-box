@@ -18,6 +18,7 @@ use domain::message::Origin;
 use domain::triage::Kind;
 use shell::notify;
 use shell::tray::{Tray, TrayCommand};
+use store::approval::Signer;
 use store::instance::{self, Claim, Instance};
 use store::pager::Pager;
 use store::text_size;
@@ -101,7 +102,8 @@ fn start(cx: &mut App) -> Result<()> {
     let (tray, commands) = Tray::new().context("cannot create the menu bar item")?;
     follow_text_size(&home, cx);
     let files = files_of(&home, &pager);
-    let inbox = cx.new(|cx| Inbox::new(pager, home, files, cx));
+    let signer = Signer::new(&home.join(FOLDER))?;
+    let inbox = cx.new(|cx| Inbox::new(pager, home, signer, files, cx));
     cx.observe(&inbox, |inbox, cx| {
         let questions = inbox.read(cx).of_kind(Kind::Question).count();
         let listed: HashSet<Origin> = Kind::ALL

@@ -154,11 +154,15 @@ pub fn state(inbox: &Inbox, mail: &Mail) -> Option<(SharedString, u32)> {
 pub fn answers(entries: &[Entry]) -> Vec<Div> {
     let (now, zone) = (Timestamp::now(), TimeZone::system());
     let answers = entries.iter().filter_map(|entry| match &entry.outcome {
-        Outcome::Answered { body, .. } => Some((entry.at, body)),
+        Outcome::Answered { body, decision, .. } => Some((entry.at, body, decision)),
         _ => None,
     });
     answers
-        .map(|(at, body)| {
+        .map(|(at, body, decision)| {
+            let sent = match decision {
+                Some(decision) => format!("서명해 보낸 {}", decision.label()),
+                None => "보낸 답".into(),
+            };
             div()
                 .flex()
                 .flex_col()
@@ -177,7 +181,7 @@ pub fn answers(entries: &[Entry]) -> Vec<Div> {
                         .text_size(theme::SMALL)
                         .text_color(rgb(theme::MUTED))
                         .child(Icon::empty().path("icons/reply.svg").xsmall())
-                        .child(format!("보낸 답 · {}", age(at, now, &zone))),
+                        .child(format!("{sent} · {}", age(at, now, &zone))),
                 )
                 .child(
                     div()
@@ -219,6 +223,9 @@ pub fn header(mail: &Mail, count: usize, controls: impl IntoElement) -> impl Int
         &TimeZone::system(),
     );
     let (icon, kind, color) = match mail.kind {
+        Kind::Question if mail.message.approval_wanted => {
+            ("icons/shield-check.svg", "승인 요청".into(), theme::WARNING)
+        }
         Kind::Question => (
             "icons/message-circle-question-mark.svg",
             "질문".into(),
@@ -267,6 +274,33 @@ pub fn header(mail: &Mail, count: usize, controls: impl IntoElement) -> impl Int
         .child(held(controls))
 }
 
+/// What the person signs, as it was sent: without Markdown, which could make it
+/// look like something else.
+fn as_sent(text: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_size(theme::SMALL)
+                .text_color(rgb(theme::MUTED))
+                .child("승인하거나 거절할 내용. 보낸 그대로 보입니다"),
+        )
+        .child(
+            div()
+                .px(px(18.))
+                .py(px(14.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(theme::LINE))
+                .bg(rgb(theme::BLOCK))
+                .text_size(theme::READING)
+                .line_height(relative(1.65))
+                .child(text.to_owned()),
+        )
+}
+
 /// The message itself.
 pub fn content(mail: &Mail, view: Option<Entity<SurfaceView>>) -> Div {
     let unreadable = mail.unreadable.as_ref().map(|reason| {
@@ -311,17 +345,23 @@ pub fn content(mail: &Mail, view: Option<Entity<SurfaceView>>) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(heading)
         }))
-        .when(!mail.text.is_empty(), |content| {
-            content.child(
-                div()
-                    .text_size(theme::READING)
-                    .line_height(relative(1.65))
-                    .child(rich_text(
-                        ("text", mail.message.id as u64),
-                        mail.text.clone(),
-                    )),
-            )
+        .when(mail.message.approval_wanted, |content| {
+            content.child(as_sent(&mail.text))
         })
+        .when(
+            !mail.text.is_empty() && !mail.message.approval_wanted,
+            |content| {
+                content.child(
+                    div()
+                        .text_size(theme::READING)
+                        .line_height(relative(1.65))
+                        .child(rich_text(
+                            ("text", mail.message.id as u64),
+                            mail.text.clone(),
+                        )),
+                )
+            },
+        )
         .children(unreadable)
         .children(view)
 }

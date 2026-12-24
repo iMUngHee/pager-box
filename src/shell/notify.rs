@@ -26,6 +26,11 @@ pub fn notification(announcement: &Announcement) -> SystemNotification {
             format!("{to}에게 보내지 못했습니다"),
             reason.clone(),
         ),
+        Announcement::NotAccepted { origin, to, reason } => (
+            tag_of(origin),
+            format!("{to}에게 보낸 결정이 인정되지 않았습니다"),
+            reason.clone(),
+        ),
     };
     SystemNotification {
         tag: tag.into(),

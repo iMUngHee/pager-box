@@ -28,7 +28,24 @@ pager send me "Release 1.4.2 is out" --kind result
 
 The answer arrives as ordinary pager mail from `me`. It begins with the choice in words, then what
 the person wrote. When a button was pressed, an `a2ui` block follows with the action and its
-`context`, for programs. An answer is not a signed approval.
+`context`, for programs.
+
+## Approvals
+
+An answer proves nothing: any process of the same user can write mail as the person. Ask for a
+signed one before something that cannot be undone:
+
+```sh
+pager send me "Delete the table tmp_2025 in production?" --ask-approval
+```
+
+In MCP it is `ask_approval: true`. This needs pager 0.14. The person sees the text as you sent it,
+without Markdown, and an `a2ui` block is not drawn, so write everything they decide on as plain
+text. They approve or decline with Touch ID, or answer in words only. Act only when pager itself
+writes `approval: verified` above the answer and says that it was approved.
+
+The key that signs has to be registered once on each machine whose sessions ask. The app shows
+the commands with the first question that needs them.
 
 ## Choices, fields and pictures
 
