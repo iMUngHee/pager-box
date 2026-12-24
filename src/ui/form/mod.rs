@@ -2,6 +2,7 @@
 
 pub mod color_input;
 pub mod day_input;
+mod figure;
 pub mod icon;
 pub mod input_view;
 pub mod month;

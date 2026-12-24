@@ -1,5 +1,6 @@
 //! What a message means and what may be answered. It knows neither the screen nor files nor pager.
 
+pub mod figure;
 pub mod message;
 pub mod offer;
 pub mod outcome;

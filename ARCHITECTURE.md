@@ -81,8 +81,10 @@ send mail as the person.
 
 **A part that messages can use.** Describe it in `catalog/parts.json`. Put the rules of its
 value in `domain::values`, and what it says in an answer in `domain::surface`. Draw it in
-`ui::form`, in a file of its own when it keeps state. `ui/form/rank.rs` is a small example. Add it to
-`examples/parts.json` and `docs/sending-mail.md`.
+`ui::form`, in a file of its own when it keeps state. `ui/form/rank.rs` is a small example. A
+part that is only read is a `domain::figure::Figure`, checked when the message is read, with a view
+in `ui/form/figure`, and is shown in `examples/figures.json`. Add any other part to
+`examples/parts.json`, and both kinds to `docs/sending-mail.md`.
 
 **Something kept on disk.** A module in `store` that takes a path; `store/text_size.rs` is the
 smallest. What is kept is a type of `domain`, or a plain value.

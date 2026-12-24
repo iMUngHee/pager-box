@@ -22,6 +22,7 @@ what will be sent.
 | Discord Components V2 | https://docs.discord.com/developers/components/reference | Component floor |
 | Linear inbox | https://linear.app/docs/inbox | Look: queue, panel, palette |
 | Missive | https://missiveapp.com | Compared, not used |
+| Ilograph | https://www.ilograph.com | Structure diagram: layers as columns, detail of the chosen box |
 | Slack Block Kit | https://docs.slack.dev/reference/block-kit/blocks/ | Table, chart, plan and task blocks |
 | LangChain Agent Inbox | https://github.com/langchain-ai/agent-inbox | Notify / question / review split |
 
@@ -61,7 +62,8 @@ catalog; `own` parts are added by this app's catalog, which extends the basic on
 | Point at a place | — | Pins on a picture | own |
 | Code | — | Code (highlighted, copy) | own |
 | Changes | — | Diff with a decision per hunk | own |
-| Data | — | Table (sort, select), Chart (line, bar, area), Stat | own |
+| Data | — | Table (sort), Chart (line, bar) | own |
+| How parts fit together | — | Structure (layers, links, what changes) | own |
 | Progress | — | Steps, Progress, updated by later mail | own |
 | Order | — | Rank (drag and up/down buttons) | own |
 | Amount | — | Slider, Rating, Number | basic + own |
@@ -76,7 +78,10 @@ catalog; `own` parts are added by this app's catalog, which extends the basic on
 | Answer | yes — parts and reply field | yes — preview above Send | yes — until sent | yes — by hand, or with the mail | n/a | n/a | n/a | no — the receiver may already have acted; the preview is the safeguard | yes | yes — Tab, Space, ⌘Enter |
 | Session | no — appears with its first mail | yes — unfolds its past mail | no — named by pager | no — owned by pager | no — most recent first | yes — same search field | no | n/a | yes | yes |
 | Picture | no | yes — click to enlarge | yes — add pins | yes — remove a pin | n/a | n/a | n/a | yes — remove a pin | yes | yes — arrows, + / −, Esc |
-| Code, table, diff | no | yes — in place | no | no | yes — table headers | no | yes — table rows, hunks | yes — before sending | yes | yes |
+| Code, diff | no | yes — in place | no | no | no | no | yes — hunks | yes — before sending | yes | yes |
+| Table | no | yes — in place, the rest of a long one on demand | no | no | yes — headers; a third press gives the sender's order back | yes — the search of the list reads it | no — a ChoicePicker asks | n/a | yes | yes — Tab, Enter |
+| Chart | no | yes — a place shows its values, a line also as a table | no | no | n/a | yes — same | no | n/a | yes — hover | yes — ← → Home End |
+| Structure | no | yes — a box shows its reason, its file and its links | no | no | n/a | yes — same | no | n/a | yes — click, click again to let go | yes — arrows, Enter |
 | Signed approval | no | yes — drawn by the app only | no | n/a | n/a | n/a | no | no — confirmed with Touch ID | yes | yes |
 
 Rules that change the result: a local sender's session can end (the reply is refused and the
@@ -126,6 +131,20 @@ J3 — Review a change
 J4 — Compare pictures
 1. Open → both pictures side by side. 2. Switch to wipe or alternate → same place, same scale.
 3. Turn on pins, click a place, write → the note is numbered and joins the answer.
+
+J9 — See how a structure changes
+1. Open → layers stand left to right with their parts, and "변경" shows what comes, changes and
+   goes, each by colour, sign and word. The counts are beside the title.
+2. "전" and "후" show either side alone. Every box stays where it was.
+3. Press a box, or move to it with the arrows → what is not linked to it fades, and the line below
+   says its name, its reason and its file.
+4. Too many layers for the width → the drawing scrolls sideways, also after the keyboard.
+
+J10 — Read figures
+1. Bars carry their values. On a line, the pointer or ← → shows the values of one place.
+2. "표로 보기" gives the same values as a table, and "그래프로 보기" goes back.
+3. A header sorts, numbers from the largest. The same header turns it round, then gives the order
+   of the sender back. "나머지 N줄 보기" opens a long table.
 
 J5 — A message the app cannot draw
 1. A surface with an unknown part or a missing child fails to parse as a whole → the message
@@ -225,6 +244,9 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 | Spacing | 18 between parts, 34 panel side padding, 46 rem widest content | derived |
 | Heights | 36 answer bar controls, 32 control, 26 small control, 46 panel header, 52 row | derived |
 | Icons | Lucide outline, 16, stroke 1.75 | departure: shipped with gpui-kit |
+| Series | `#6f7cf0`, `#d28e05`, `#00a888`, in this order; at most three | derived: told apart by people who confuse colours, 3:1 on the block |
+| Added / changed / removed | good / warning / bad, with plus, pencil or minus and the word; what goes is dashed and struck out | from the chosen mock-up |
+| Structure | box 146 × 62, 26 between boxes, 55 between layers, more where lines or their names need it; line 1.5, corners 8 | from the chosen mock-up |
 | App icon, menu bar icon | an inbox tray with stacked mail; `assets/icon/*.svg`, drawn by `scripts/icons.sh` | own |
 | Empty states | the same tray, its top sheet showing the state; `assets/art/*.svg` at 220 × 160 | own |
 | Motion | switch and progress only, 150 ms; nothing moves when mail arrives | derived |
@@ -258,6 +280,9 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 - The letters J, K, E and R do nothing while a dialog is open.
 - A dialog closes with 확인, ✕ or Esc, not with a click beside it, and keeps what was entered.
 - An alert carries an icon and a coloured line; its text stays in the text colour.
+- A structure is drawn from what the message says about it: layers, parts and links. The app places
+  them, so a line never crosses a box. A link to a part that comes or goes does the same.
+- A chart has one scale and at most three series. Lines that end close together are named above the drawing instead of at their ends.
 - Accept and Reject keep their icon and word; Reject opens a reason field in place.
 
 ## Responsive & Accessibility
@@ -300,7 +325,7 @@ week, then the date.
 - 2026-12-23: a damaged file is news to close, not a failure that takes the panel.
 - 2026-12-23: the app has its own A2UI catalog, `catalog/parts.json`, which extends the basic one.
   Switch, Number, Rating, Rank, ColorPicker, Alert and Collapsible are in it. Picture compare with
-  pins, diffs, tables, charts and progress come next.
+  pins, diffs and progress come next.
 - 2026-12-23: the date field and the stars are drawn by the app. The library's calendar cannot be
   reached with the keyboard, and its focus mark covers the star.
 - Open: the light theme's values.
@@ -311,6 +336,9 @@ week, then the date.
   that would go and sending has no undo.
 - 2026-12-24: text is larger than in the reference and can be resized, because the owner found it
   too small. Popups open below, above or beside their field, whichever leaves it in view.
+- 2026-12-24: changes in code are shown as a structure rather than as lines of a diff. The owner chose
+  layers as columns from left to right, over layers as rows and over two drawings side by side.
+- 2026-12-24: a table is for reading. Choosing rows is left to the ChoicePicker until a message needs it.
 - Open: signed approval waits until pager can verify a signature.
 
 Decided for you

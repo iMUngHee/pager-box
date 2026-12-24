@@ -246,6 +246,277 @@
       },
       "required": ["component", "text"],
       "description": "A remark that stands out."
+    },
+    "Table": {
+      "type": "object",
+      "description": "Rows to read and to sort. Its values are written out, not read from the data model.",
+      "properties": {
+        "component": {
+          "const": "Table"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Shown above it."
+        },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60,
+                "description": "The header."
+              },
+              "kind": {
+                "type": "string",
+                "enum": ["text", "code", "number", "change"],
+                "default": "text",
+                "description": "A change is a number with its sign."
+              }
+            },
+            "required": ["label"],
+            "additionalProperties": false
+          }
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 500,
+          "description": "Each row holds one value for each column. Null is an empty cell.",
+          "items": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": ["string", "number", "null"],
+              "maxLength": 300
+            }
+          }
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": ["component", "label", "columns", "rows"]
+    },
+    "Chart": {
+      "type": "object",
+      "description": "Amounts to compare, or how they change. Its values are written out, not read from the data model.",
+      "properties": {
+        "component": {
+          "const": "Chart"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Shown above it."
+        },
+        "variant": {
+          "type": "string",
+          "enum": ["bar", "line"],
+          "default": "bar"
+        },
+        "labels": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 400,
+          "description": "What the values belong to, in order. At most 40 for bars.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "description": "A name or a date."
+          }
+        },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40,
+                "description": "What was measured."
+              },
+              "values": {
+                "type": "array",
+                "maxItems": 400,
+                "description": "One for each label. Null is a gap.",
+                "items": {
+                  "type": ["number", "null"]
+                }
+              }
+            },
+            "required": ["name", "values"],
+            "additionalProperties": false
+          }
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 12,
+          "description": "Shown after each value."
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": ["component", "label", "labels", "series"]
+    },
+    "Structure": {
+      "type": "object",
+      "description": "Parts in layers, how they are linked, and what changes. The app places them.",
+      "properties": {
+        "component": {
+          "const": "Structure"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Shown above it."
+        },
+        "layers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "From the one that uses to the one that is used.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 30,
+                "description": "The name of the layer."
+              },
+              "parts": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 60,
+                      "description": "Named by the links."
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 60,
+                      "description": "Shown in the box."
+                    },
+                    "icon": {
+                      "type": "string",
+                      "enum": [
+                        "app",
+                        "window",
+                        "form",
+                        "list",
+                        "inbox",
+                        "send",
+                        "timer",
+                        "link",
+                        "terminal",
+                        "file",
+                        "folder",
+                        "book",
+                        "database",
+                        "server",
+                        "cloud",
+                        "web",
+                        "code",
+                        "package",
+                        "queue",
+                        "key",
+                        "lock",
+                        "user",
+                        "agent",
+                        "gauge",
+                        "settings",
+                        "search",
+                        "bell",
+                        "image",
+                        "test"
+                      ],
+                      "default": "package"
+                    },
+                    "change": {
+                      "type": "string",
+                      "enum": ["added", "changed", "removed"],
+                      "description": "What happens to it. Without it, it stays as it is."
+                    },
+                    "note": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 300,
+                      "description": "Why, or what it does."
+                    },
+                    "file": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200,
+                      "description": "Where it is."
+                    }
+                  },
+                  "required": ["id", "name"],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": ["name", "parts"],
+            "additionalProperties": false
+          }
+        },
+        "links": {
+          "type": "array",
+          "maxItems": 80,
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60,
+                "description": "The id of the part that uses."
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60,
+                "description": "The id of the part that is used."
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 20,
+                "description": "Shown on the line."
+              },
+              "change": {
+                "type": "string",
+                "enum": ["added", "changed", "removed"],
+                "description": "What happens to it. Without it, it stays as it is."
+              }
+            },
+            "required": ["from", "to"],
+            "additionalProperties": false
+          }
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        }
+      },
+      "required": ["component", "label", "layers"]
     }
   }
 }

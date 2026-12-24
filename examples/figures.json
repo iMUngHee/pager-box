@@ -1,0 +1,133 @@
+[
+  {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "change",
+      "catalogId": "https://github.com/iMUngHee/pager-box/blob/main/catalog/parts.json",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": ["structure", "speed", "mail", "files", "go"]
+        },
+        {
+          "id": "structure",
+          "component": "Structure",
+          "label": "구조",
+          "layers": [
+            {
+              "name": "화면",
+              "parts": [
+                {"id": "mail", "name": "메일 화면", "icon": "window", "change": "changed", "note": "pager를 직접 부르던 코드를 뺐습니다.", "file": "src/ui/window"},
+                {"id": "form", "name": "입력 부품", "icon": "form", "file": "src/ui/form"},
+                {"id": "list", "name": "목록과 창", "icon": "app", "file": "src/main.rs"}
+              ]
+            },
+            {
+              "name": "앱",
+              "parts": [
+                {"id": "timer", "name": "3초 타이머", "icon": "timer", "change": "removed", "note": "새 메일을 3초마다 확인하던 타이머입니다.", "file": "src/inbox.rs"},
+                {"id": "inbox", "name": "받은 메일", "icon": "inbox", "change": "changed", "note": "새 메일이 올 때까지 기다렸다가 바로 읽습니다.", "file": "src/app/inbox.rs"}
+              ]
+            },
+            {
+              "name": "저장",
+              "parts": [
+                {"id": "pager", "name": "pager 연결", "icon": "link", "change": "changed", "note": "기다리는 명령 wait와 읽음 취소를 더했습니다.", "file": "src/store/pager.rs"},
+                {"id": "out", "name": "보낼 답", "icon": "send", "file": "src/store/outbox.rs"},
+                {"id": "rec", "name": "답 기록", "icon": "book", "file": "src/store/record.rs"},
+                {"id": "lock", "name": "실행 잠금", "icon": "lock", "change": "added", "note": "앱이 두 개 켜지면 나중 것을 끝냅니다.", "file": "src/store/instance.rs"}
+              ]
+            },
+            {
+              "name": "앱 밖",
+              "parts": [
+                {"id": "cli", "name": "pager", "icon": "terminal", "file": "pager 0.13.0"},
+                {"id": "disk", "name": "파일", "icon": "folder", "file": "Application Support"}
+              ]
+            }
+          ],
+          "links": [
+            {"from": "mail", "to": "pager", "change": "removed"},
+            {"from": "mail", "to": "inbox"},
+            {"from": "form", "to": "inbox"},
+            {"from": "list", "to": "inbox"},
+            {"from": "list", "to": "lock"},
+            {"from": "timer", "to": "pager"},
+            {"from": "inbox", "to": "pager", "label": "wait", "change": "added"},
+            {"from": "inbox", "to": "out"},
+            {"from": "inbox", "to": "rec"},
+            {"from": "pager", "to": "cli"},
+            {"from": "out", "to": "disk"},
+            {"from": "rec", "to": "disk"},
+            {"from": "lock", "to": "disk"}
+          ]
+        },
+        {
+          "id": "speed",
+          "component": "Chart",
+          "label": "보낸 메일이 앱에 보일 때까지",
+          "unit": "초",
+          "labels": ["0.9.0", "0.12.0"],
+          "series": [
+            {
+              "name": "가운데 값",
+              "values": [1.13, 0.13]
+            },
+            {
+              "name": "가장 느릴 때",
+              "values": [2.96, 0.21]
+            }
+          ]
+        },
+        {
+          "id": "mail",
+          "component": "Chart",
+          "variant": "line",
+          "label": "하루에 오간 메일",
+          "unit": "통",
+          "labels": ["12/11", "12/12", "12/13", "12/14", "12/15", "12/16", "12/17", "12/18", "12/19", "12/20", "12/21", "12/22", "12/23", "12/24"],
+          "series": [
+            {
+              "name": "이 Mac",
+              "values": [12, 18, 15, 22, 30, 9, 7, 25, 28, 31, 27, 35, 14, 38]
+            },
+            {
+              "name": "VM",
+              "values": [5, 9, 8, 12, 16, 3, 2, 11, 15, 14, 18, 20, 6, 22]
+            }
+          ]
+        },
+        {
+          "id": "files",
+          "component": "Table",
+          "label": "파일별 줄 수",
+          "columns": [
+            {"label": "파일", "kind": "code"},
+            {"label": "전", "kind": "number"},
+            {"label": "후", "kind": "number"},
+            {"label": "차이", "kind": "change"}
+          ],
+          "rows": [
+            ["ui/form/surface_view.rs", 1881, 1876, -5],
+            ["app/inbox.rs", 1365, 1682, 317],
+            ["store/pager.rs", 543, 515, -28],
+            ["store/record.rs", 359, 330, -29],
+            ["domain/values.rs", 676, 684, 8],
+            ["ui/form/input_view.rs", 503, 494, -9]
+          ]
+        },
+        {
+          "id": "go",
+          "component": "Button",
+          "variant": "primary",
+          "child": "go_text",
+          "action": {
+            "event": {"name": "go", "userMessage": "이대로 진행해 주세요"}
+          }
+        },
+        {"id": "go_text", "component": "Text", "text": "이대로 진행"}
+      ]
+    }
+  }
+]

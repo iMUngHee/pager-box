@@ -12,9 +12,10 @@ use a2ui_runtime::{
     ActionScope, CatalogSet, Clock, FixedClock, FunctionRegistry, MessageProcessor, Node, NodeId,
     NodeState, Pointer, Prop, StateLimits,
 };
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use crate::domain::figure::Figure;
 use crate::domain::parts;
 use crate::domain::values;
 
@@ -23,6 +24,9 @@ const FENCE: &str = "```a2ui";
 /// Bounds what is drawn. A kilobyte that names the same children over and over
 /// can expand to every node the runtime allows by default, 100 000.
 const MAX_NODES: usize = 2_000;
+/// How often tables, charts and structures are drawn in one message. Each
+/// takes far longer than another part.
+const MAX_FIGURES: usize = 20;
 
 /// What a button answers.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +90,8 @@ pub struct Surface {
     processor: MessageProcessor,
     id: String,
     touched: bool,
+    /// What is there to be read, by the id of its part.
+    figures: HashMap<String, Arc<Figure>>,
 }
 
 impl Surface {
@@ -127,9 +133,40 @@ impl Surface {
             processor,
             id,
             touched: false,
+            figures: HashMap::new(),
         };
+        surface.figures = surface.read_figures()?;
         surface.settle();
         Ok(surface)
+    }
+
+    /// Their values are written out in the message, so they stay as they are.
+    fn read_figures(&self) -> Result<HashMap<String, Arc<Figure>>> {
+        let mut figures = HashMap::new();
+        let mut drawn = 0;
+        let sent = self.processor.surface(&self.id);
+        for node in self.nodes() {
+            if figures.contains_key(&node.component_id) {
+                drawn += 1;
+                continue;
+            }
+            let part = sent.and_then(|sent| sent.component(&node.component_id));
+            let part = part.map(|part| Value::Object(part.clone()));
+            if let Some(figure) = part.as_ref().and_then(Figure::read) {
+                figures.insert(node.component_id.clone(), Arc::new(figure?));
+                drawn += 1;
+            }
+        }
+        ensure!(
+            drawn <= MAX_FIGURES,
+            "표와 그래프와 구조도는 메일마다 {MAX_FIGURES}개까지 그립니다"
+        );
+        Ok(figures)
+    }
+
+    /// The table, chart or structure that `node` shows.
+    pub fn figure(&self, node: &Node) -> Option<&Arc<Figure>> {
+        self.figures.get(&node.component_id)
     }
 
     /// Writes what the inputs show where the data holds something they cannot
@@ -281,7 +318,9 @@ impl Surface {
                 .into_iter()
                 .chain(options)
         });
+        let figures = self.figures.values().flat_map(|figure| figure.texts());
         texts
+            .chain(figures)
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
             .collect()
@@ -656,6 +695,9 @@ pub mod tests {
     /// Holds every input and every part that opens.
     pub const PARTS: &str = include_str!("../../examples/parts.json");
 
+    /// Holds a table, both charts and a structure.
+    pub const FIGURES: &str = include_str!("../../examples/figures.json");
+
     pub fn chosen(text: &str) -> Choice {
         Choice {
             text: text.into(),
@@ -714,6 +756,48 @@ pub mod tests {
             action["context"],
             json!({"choice": ["b"], "note": "여백이 더 좋아요"})
         );
+    }
+
+    fn figures(part: &Value) -> Result<Surface> {
+        let block = json!({"version": "1.0", "createSurface": {
+            "surfaceId": "s", "catalogId": parts::CATALOG_ID, "components": [part]}});
+        Surface::parse(&block.to_string())
+    }
+
+    #[test]
+    fn a_figure_is_read_with_the_message_and_found_by_its_words() {
+        let mut part = json!({"id": "root", "component": "Structure", "label": "구조",
+            "layers": [{"name": "앱", "parts": [{"id": "a", "name": "받은 메일", "file": "inbox.rs"}]}]});
+        let surface = figures(&part).unwrap();
+        let root = surface.node(surface.root().unwrap()).unwrap();
+        assert!(matches!(
+            surface.figure(root).map(AsRef::as_ref),
+            Some(Figure::Structure(_))
+        ));
+        assert!(!surface.has_inputs());
+        for word in ["구조", "받은 메일", "inbox.rs"] {
+            assert!(surface.texts().iter().any(|text| text == word), "{word}");
+        }
+
+        part["links"] = json!([{"from": "a", "to": "gone"}]);
+        let error = figures(&part).err().map(|error| format!("{error:#}"));
+        assert!(error.is_some_and(|error| error.contains("‘gone’")));
+        part["links"] = json!({"@path": "/links"});
+        assert!(figures(&part).is_err(), "values are written out");
+    }
+
+    #[test]
+    fn a_figure_named_again_and_again_is_refused() {
+        let named = |times: usize| {
+            let block = json!({"version": "1.0", "createSurface": {
+                "surfaceId": "s", "catalogId": parts::CATALOG_ID, "components": [
+                    {"id": "root", "component": "Column", "children": vec!["t"; times]},
+                    {"id": "t", "component": "Table", "label": "표",
+                        "columns": [{"label": "수"}], "rows": [["1"]]}]}});
+            Surface::parse(&block.to_string())
+        };
+        assert!(named(MAX_FIGURES).is_ok());
+        assert!(named(MAX_FIGURES + 1).is_err());
     }
 
     #[test]
@@ -953,9 +1037,11 @@ pub mod tests {
     #[test]
     fn the_parts_to_copy_from_the_guide_are_read() {
         let guide = include_str!("../../docs/sending-mail.md");
-        let (_, parts) = guide.split_once("```json\n").unwrap();
-        let (parts, _) = parts.split_once("```").unwrap();
-        let mut parts: Vec<Value> = serde_json::from_str(parts).unwrap();
+        let blocks = guide.split("```json\n").skip(1);
+        let blocks = blocks.map(|block| block.split_once("```").unwrap().0);
+        let blocks = blocks.map(|block| serde_json::from_str::<Vec<Value>>(block).unwrap());
+        let mut parts: Vec<Value> = blocks.flatten().collect();
+        assert!(parts.iter().any(|part| part["component"] == "Structure"));
         let shown: Vec<&str> = parts
             .iter()
             .filter_map(|part| part["id"].as_str())

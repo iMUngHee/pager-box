@@ -34,8 +34,9 @@ the person wrote. When a button was pressed, an `a2ui` block follows with the ac
 
 Add one fenced `a2ui` block with [A2UI](https://a2ui.org) v1.0 messages that create one surface
 from the basic catalog or from the app's own, which adds more inputs to it.
-[examples/compare.json](../examples/compare.json) and
-[examples/parts.json](../examples/parts.json) are complete ones:
+[examples/compare.json](../examples/compare.json),
+[examples/parts.json](../examples/parts.json) and
+[examples/figures.json](../examples/figures.json) are complete ones:
 
 ````sh
 pager send me "$(printf 'Which one?\n\n```a2ui\n%s\n```' "$(cat examples/compare.json)")"
@@ -74,6 +75,9 @@ https://github.com/iMUngHee/pager-box/blob/main/catalog/parts.json
 | `ColorPicker` | `#rrggbb`; `swatches` are offered first |
 | `Alert` | `info`, `success`, `warning` or `error`; `text` is Markdown |
 | `Collapsible` | A part that folds; `open: true` starts it open |
+| `Structure` | Layers of parts, the links between them, and what changes |
+| `Chart` | `variant` `bar` or `line`; up to 3 `series` over the same `labels`; `unit` |
+| `Table` | `columns` of the `kind` `text`, `code`, `number` or `change`, and `rows` that the person can sort |
 
 One of each input, to copy. Every `value` is bound to the data model, so that the answer can hold
 it:
@@ -108,6 +112,36 @@ it:
   {"id": "reason", "component": "Modal", "trigger": "ask", "content": "why"}
 ]
 ```
+
+To explain a change in code, show the structure rather than the lines. The app places the boxes and
+the lines, and the person looks at it before, after, or with the changes marked:
+
+```json
+[
+  {"id": "shape", "component": "Structure", "label": "How mail arrives",
+    "layers": [
+      {"name": "App", "parts": [
+        {"id": "timer", "name": "Timer", "icon": "timer", "change": "removed",
+          "note": "Asked every 3 seconds.", "file": "src/inbox.rs"},
+        {"id": "inbox", "name": "Inbox", "icon": "inbox", "change": "changed"}]},
+      {"name": "Store", "parts": [{"id": "pager", "name": "pager", "icon": "terminal"}]}],
+    "links": [
+      {"from": "timer", "to": "pager"},
+      {"from": "inbox", "to": "pager", "label": "wait", "change": "added"}]},
+  {"id": "speed", "component": "Chart", "label": "Until mail is shown", "unit": "s",
+    "labels": ["before", "after"], "series": [{"name": "median", "values": [1.13, 0.13]}]},
+  {"id": "lines", "component": "Table", "label": "Lines",
+    "columns": [{"label": "File", "kind": "code"}, {"label": "Change", "kind": "change"}],
+    "rows": [["src/inbox.rs", -120], ["src/app/inbox.rs", 310]]}
+]
+```
+
+A message draws up to 20 of these. Numbers go up to 10¹⁵; send a longer one as text.
+
+- Layers go from the one that uses to the one that is used, at most 8 of 12 parts. Four fit without
+  scrolling. A link to a part that is added or removed is so too, and needs no `change`.
+- `note` says why, and `file` where. Both are shown when the box is pressed.
+- The values of these three are written out: a path into the data model is refused.
 
 A date with a time comes back with the person's UTC offset, `2026-12-24T15:30:00+09:00`; a date
 alone as `2026-12-24` and a time alone as `15:30`. `min` and `max` take the same forms, and a time

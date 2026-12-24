@@ -23,6 +23,7 @@ use crate::domain::offer::MainButton;
 use crate::domain::surface::{self, Choice, Surface};
 use crate::domain::values;
 use crate::media;
+use crate::ui::form::figure;
 use crate::ui::form::icon;
 use crate::ui::form::input_view::{self, Field};
 use crate::ui::form::rank::{Entry, rank};
@@ -63,6 +64,8 @@ pub struct SurfaceView {
     /// Whether the sender is on this machine, so its file paths are ours.
     local: bool,
     fields: HashMap<NodeId, (Field, Subscription)>,
+    /// The tables, charts and structures, each with how it is looked at.
+    figures: HashMap<NodeId, AnyView>,
     open_tabs: HashMap<NodeId, usize>,
     /// The folding parts that are not as the sender left them.
     turned: HashSet<NodeId>,
@@ -107,6 +110,7 @@ impl SurfaceView {
             scroll,
             local,
             fields: HashMap::new(),
+            figures: HashMap::new(),
             open_tabs: HashMap::new(),
             turned: HashSet::new(),
             dialogs: Vec::new(),
@@ -194,7 +198,7 @@ impl SurfaceView {
         self.pointed_out = Some(part);
         self.is_leading.set(true);
         if !self.dialogs.is_empty() {
-            self.dialog_scroll = ScrollHandle::new();
+            self.dialog_scroll.set_offset(Point::default());
             window.focus(&self.dialog_focus, cx);
         }
         cx.notify();
@@ -224,7 +228,7 @@ impl SurfaceView {
 
     fn open_dialog(&mut self, dialog: NodeId, window: &mut Window, cx: &mut Context<Self>) {
         self.dialogs.push(dialog);
-        self.dialog_scroll = ScrollHandle::new();
+        self.dialog_scroll.set_offset(Point::default());
         window.focus(&self.dialog_focus, cx);
         self.is_starting.set(true);
         cx.notify();
@@ -242,7 +246,7 @@ impl SurfaceView {
             let Some(dialog) = self.dialogs.pop() else {
                 return false;
             };
-            self.dialog_scroll = ScrollHandle::new();
+            self.dialog_scroll.set_offset(Point::default());
             self.close_fields(cx);
             if let Some(trigger) = self.handles.get(&dialog) {
                 window.focus(trigger, cx);
@@ -283,8 +287,13 @@ impl SurfaceView {
         self.hovered = self.hovered.filter(|id| self.buttons.contains_key(id));
 
         let nodes = surface.nodes();
+        let dialogs = nodes
+            .iter()
+            .filter_map(|node| surface::child(node, "content"));
+        let dialogs: Vec<NodeId> = dialogs.collect();
         let is_kept = |id: &NodeId| nodes.iter().any(|node| node.id == *id);
         self.fields.retain(|id, _| is_kept(id));
+        self.figures.retain(|id, _| is_kept(id));
         self.dialogs.retain(is_kept);
         self.handles.retain(|id, _| is_kept(id));
         let mut urls = Vec::new();
@@ -296,6 +305,17 @@ impl SurfaceView {
                     self.handles.entry(id).or_insert_with(|| cx.focus_handle());
                 }
                 _ => {}
+            }
+            if let Some(shown) = surface.figure(node) {
+                let in_dialog = dialogs.iter().any(|dialog| surface.contains(*dialog, id));
+                let scroll = if in_dialog {
+                    &self.dialog_scroll
+                } else {
+                    &self.scroll
+                };
+                let view = || figure::view(shown, scroll, cx);
+                self.figures.entry(id).or_insert_with(view);
+                continue;
             }
             if let Some((field, _)) = self.fields.get_mut(&id) {
                 field.show(node, window, cx);
@@ -609,6 +629,9 @@ impl SurfaceView {
                     this.open_dialog(id, window, cx);
                 }));
                 div().flex().child(reveal(name("place"), scroll, button))
+            }
+            Some("Table" | "Chart" | "Structure") => {
+                div().w_full().children(self.figures.get(&id).cloned())
             }
             Some("Alert") => alert(node, name("text")),
             Some("Icon") => div().flex().children(icon::draw(surface, node)),
@@ -1329,7 +1352,7 @@ mod tests {
     use gpui_kit::{ScrollHandle, TestAppContext, VisualTestContext, px};
 
     use super::{Field, Picture, Pressed, SurfaceView};
-    use crate::domain::surface::tests::{COMPARE, PARTS, find};
+    use crate::domain::surface::tests::{COMPARE, FIGURES, PARTS, find};
     use crate::domain::surface::{self, Surface};
 
     fn shared(block: &str) -> Rc<RefCell<Surface>> {
@@ -1383,6 +1406,31 @@ mod tests {
                 panic!("not a field of several lines")
             };
             assert_eq!(note.read(cx).value(), "여백이 좋아요");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_figure_stays_as_the_person_left_it_and_is_no_answer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SurfaceView::new(shared(FIGURES), true, ScrollHandle::new(), window, cx)
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        let kept = view.read_with(cx, |view, _| {
+            assert_eq!(view.figures.len(), 4);
+            assert!(!view.surface.borrow().has_inputs());
+            assert_eq!(view.main_button().unwrap().label, "이대로 진행");
+            view.figures.clone()
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.set_disabled(true, cx);
+            view.sync(window, cx);
+            assert!(view.figures == kept, "the same views");
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(("part", 0_usize), cx);
+            window.render_frame(cx);
         });
     }
 

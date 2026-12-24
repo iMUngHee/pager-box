@@ -16,6 +16,8 @@ pub const LINE: u32 = 0x23252a;
 pub const EDGE: u32 = 0x6b707a;
 pub const HOVER: u32 = 0x191a1e;
 pub const SELECTED: u32 = 0x20222b;
+/// The chosen one of a few buttons that share a [`FIELD`].
+pub const RAISED: u32 = 0x2f3138;
 pub const INK: u32 = 0xf2f3f5;
 pub const MUTED: u32 = 0x8f959e;
 pub const ACCENT: u32 = 0x5e6ad2;
@@ -23,6 +25,9 @@ pub const ACCENT_INK: u32 = 0xa3acf5;
 pub const GOOD: u32 = 0x5fc992;
 pub const WARNING: u32 = 0xe5b567;
 pub const BAD: u32 = 0xf28b82;
+/// What a chart tells apart, in this order. People who confuse colours can tell
+/// these three. A fourth has to be checked for that.
+pub const SERIES: [u32; 3] = [0x6f7cf0, 0xd28e05, 0x00a888];
 
 /// The size that everything else follows, from the smallest to the largest.
 const TEXT_SIZES: [f32; 7] = [13., 15., USUAL, 19., 21., 24., 27.];
@@ -202,7 +207,7 @@ mod tests {
 
     use super::{
         ACCENT, ACCENT_INK, AVATARS, BAD, BLOCK, EDGE, FIELD, GOOD, INK, MUTED, PANEL, Resize,
-        SELECTED, WARNING, WINDOW, initials, is_offered, resized, set_text_size,
+        SELECTED, SERIES, WARNING, WINDOW, initials, is_offered, resized, set_text_size,
     };
 
     #[gpui_kit::test]
@@ -254,6 +259,9 @@ mod tests {
         }
         for behind in [WINDOW, PANEL, BLOCK] {
             assert!(contrast(EDGE, behind) >= 3., "{behind:06x}");
+        }
+        for series in SERIES {
+            assert!(contrast(series, BLOCK) >= 3., "{series:06x}");
         }
         for color in AVATARS.into_iter().chain([ACCENT]) {
             assert!(contrast(color, 0xffffff) >= 4.5, "white on {color:06x}");
