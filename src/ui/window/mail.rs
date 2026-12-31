@@ -38,6 +38,8 @@ actions!(
         Acknowledge,
         OpenNext,
         OpenPrevious,
+        ReplyNext,
+        ReplyPrevious,
         /// Moves the keyboard to the field for the person's own words.
         Write,
         /// Closes the dialog or the picture over the mail, or leaves the text field.
@@ -79,6 +81,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("j", OpenNext, free),
         KeyBinding::new("k", OpenPrevious, free),
+        KeyBinding::new("shift-j", ReplyNext, Some("MailList")),
+        KeyBinding::new("shift-k", ReplyPrevious, Some("MailList")),
         KeyBinding::new("down", OpenNext, Some("MailList")),
         KeyBinding::new("up", OpenPrevious, Some("MailList")),
         KeyBinding::new("e", Acknowledge, free),
@@ -97,6 +101,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-f", Search, Some(CONTEXT)),
         KeyBinding::new("cmd-f", Search, writing),
         KeyBinding::new("down", EnterResults, Some("MailSearch > Input")),
+        KeyBinding::new("shift-j", ReplyNext, Some("MailList")),
+        KeyBinding::new("shift-k", ReplyPrevious, Some("MailList")),
         KeyBinding::new("down", OpenNext, Some("PastList")),
         KeyBinding::new("up", OpenPrevious, Some("PastList")),
         KeyBinding::new("enter", Unfold, Some("PastList")),
@@ -451,6 +457,25 @@ impl MailWindow {
         }
     }
 
+    fn write(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = self.on_screen(cx).map(|open| &open.origin);
+        let mail = origin.and_then(|origin| self.inbox.read(cx).mail(origin));
+        if mail.is_some_and(|mail| mail.message.reply_to.is_some()) {
+            self.reply.update(cx, |reply, cx| reply.focus(window, cx));
+        }
+    }
+
+    fn reply_at(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.open.as_ref().map(|open| open.origin.clone());
+        self.step(by, window, cx);
+        if self
+            .on_screen(cx)
+            .is_some_and(|open| Some(&open.origin) != before.as_ref())
+        {
+            self.write(window, cx);
+        }
+    }
+
     /// What the bar offers for `mail` now.
     fn offer(&self, mail: &Mail, window: &Window, cx: &App) -> Offer {
         let open = self.open.as_ref();
@@ -654,6 +679,7 @@ impl MailWindow {
                     ("J", "다음"),
                     ("K", "이전"),
                     ("R", "답장"),
+                    ("⇧ J/K", "이동해 답장"),
                     ("E", "넘기기"),
                     ("Space", "내리기"),
                 ]))
@@ -724,6 +750,7 @@ impl MailWindow {
         let line = Line {
             sender: mail.sender(),
             title: mail.title.clone(),
+            event: mail.message.label(),
             from: from(&mail.sender(), mail.machine()),
             when,
             open,
@@ -734,9 +761,15 @@ impl MailWindow {
             unfolded: None,
         };
         line.draw(("mail", mail.message.id as u64))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .test_support()
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.show(&origin, window, cx);
                 window.focus(&this.list_focus, cx);
+                if event.click_count() == 2
+                    && this.on_screen(cx).is_some_and(|open| open.origin == origin)
+                {
+                    this.write(window, cx);
+                }
             }))
     }
 
@@ -1112,7 +1145,7 @@ impl MailWindow {
                     div()
                         .text_size(theme::SMALL)
                         .text_color(rgb(theme::MUTED))
-                        .child(when),
+                        .child(format!("{} · {when}", mail.message.label())),
                 )
                 .child(message_view::content(mail, None).gap(px(10.)));
             parts.push(pointed_out(older, mail.origin(), open));
@@ -1301,14 +1334,11 @@ impl Render for MailWindow {
             .on_action(cx.listener(|this, _: &OpenPrevious, window, cx| {
                 this.step(-1, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Write, window, cx| {
-                let origin = this.on_screen(cx).map(|open| &open.origin);
-                let mail = origin.and_then(|origin| this.inbox.read(cx).mail(origin));
-                // Without a name to answer the field is not drawn.
-                if mail.is_some_and(|mail| mail.message.reply_to.is_some()) {
-                    this.reply.update(cx, |reply, cx| reply.focus(window, cx));
-                }
-            }))
+            .on_action(cx.listener(|this, _: &Write, window, cx| this.write(window, cx)))
+            .on_action(cx.listener(|this, _: &ReplyNext, window, cx| this.reply_at(1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ReplyPrevious, window, cx| this.reply_at(-1, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.turn(1., cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.turn(-1., cx)))
             .on_action(cx.listener(|this, _: &Leave, window, cx| this.leave(window, cx)))
@@ -2150,6 +2180,54 @@ mod tests {
         assert_eq!(shown(&mail, cx), Some(1), "the words are not thrown away");
         press("cmd-enter", cx);
         assert!(fixture.sent()[0].ends_with(" -- a 고마워요"));
+    }
+
+    #[gpui_kit::test]
+    fn moving_to_reply_only_edits_the_chosen_mail(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        let inbox = fixture.start(cx);
+        cx.run_until_parked();
+        let (mail, cx) = open(&inbox, cx);
+
+        press("shift-j", cx);
+        assert_eq!(shown(&mail, cx), Some(1));
+        cx.update(|window, cx| window.input("가", cx));
+        press("escape", cx);
+        press("shift-k", cx);
+        assert_eq!(shown(&mail, cx), Some(2));
+        cx.update(|window, cx| window.input("나", cx));
+        press("escape", cx);
+        let words = |cx: &mut VisualTestContext| {
+            mail.read_with(cx, |mail, cx| mail.reply.read(cx).value().to_string())
+        };
+        assert_eq!(words(cx), "나");
+
+        // At the edge the next letter must still be a list command.
+        press("shift-k", cx);
+        press("j", cx);
+        assert_eq!(shown(&mail, cx), Some(1));
+        assert_eq!(words(cx), "가");
+        assert!(fixture.sent().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_opens_the_reply_field_without_sending(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(2);
+        let inbox = fixture.start(cx);
+        cx.run_until_parked();
+        let (mail, cx) = open(&inbox, cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.double_click(("mail", 1_u64), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&mail, cx), Some(1));
+        cx.update(|window, cx| window.input("답장", cx));
+        assert_eq!(
+            mail.read_with(cx, |mail, cx| mail.reply.read(cx).value().to_string()),
+            "답장"
+        );
+        assert!(fixture.sent().is_empty());
     }
 
     #[gpui_kit::test]

@@ -20,11 +20,12 @@ pub const TITLE_BAR: Pixels = px(46.);
 /// same line.
 pub const COLUMN: Rems = rems(46.);
 
-/// One line of a list.
+/// One row of a list.
 pub struct Line {
     /// Whose initials are shown.
     pub sender: String,
     pub title: String,
+    pub event: &'static str,
     /// The sender and the machine.
     pub from: String,
     pub when: String,
@@ -45,8 +46,9 @@ impl Line {
     /// Draws the line. The caller says what a click does.
     pub fn draw(self, id: impl Into<ElementId>) -> Stateful<Div> {
         let label = format!(
-            "{}{}, {}, {}",
+            "{}{}, {}, {}, {}",
             if self.new { "새 메일 " } else { "" },
+            self.event,
             self.title,
             self.from,
             self.when
@@ -101,7 +103,11 @@ impl Line {
                                     .flex_none()
                                     .text_size(theme::SMALL)
                                     .text_color(rgb(theme::MUTED))
-                                    .child(self.when),
+                                    .child(if self.inside {
+                                        format!("{} · {}", self.event, self.when)
+                                    } else {
+                                        self.when
+                                    }),
                             ),
                     )
                     .children((!self.inside).then(|| {
@@ -111,6 +117,12 @@ impl Line {
                             .gap_2()
                             .text_size(theme::SMALL)
                             .text_color(rgb(theme::MUTED))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme::INK))
+                                    .child(self.event),
+                            )
                             .child(div().flex_1().min_w_0().truncate().child(self.from))
                             .children(self.notes.into_iter().map(|(text, color)| {
                                 div().flex_none().text_color(rgb(color)).child(text)
@@ -228,11 +240,19 @@ pub fn header(mail: &Mail, count: usize, controls: impl IntoElement) -> impl Int
         }
         Kind::Question => (
             "icons/message-circle-question-mark.svg",
-            "질문".into(),
+            format!("{} · 질문", mail.message.label()),
             theme::ACCENT_INK,
         ),
-        Kind::Notice if count > 1 => ("icons/bell.svg", format!("알림 {count}개"), theme::MUTED),
-        Kind::Notice => ("icons/bell.svg", "알림".to_owned(), theme::MUTED),
+        Kind::Notice if count > 1 => (
+            "icons/bell.svg",
+            format!("{} 외 {}개", mail.message.label(), count - 1),
+            theme::MUTED,
+        ),
+        Kind::Notice => (
+            "icons/bell.svg",
+            mail.message.label().to_owned(),
+            theme::MUTED,
+        ),
     };
     drag_area(div())
         .flex()

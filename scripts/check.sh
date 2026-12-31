@@ -14,6 +14,16 @@ step() {
 }
 
 step cargo fmt --check
+if [ "$(uname -s)" = Linux ]; then
+  # The menu bar and signing helper are built and tested on macOS.
+  step cargo clippy --locked --no-default-features --all-targets -- -D warnings
+  if [ "${1-}" = --fast ]; then
+    step cargo test --locked --no-default-features --test policy
+  else
+    step cargo test --locked --no-default-features
+  fi
+  exit 0
+fi
 step cargo clippy --locked --all-targets -- -D warnings
 if [ "${1-}" = --fast ]; then
   step cargo test --locked --test policy

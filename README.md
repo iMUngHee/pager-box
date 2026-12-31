@@ -9,7 +9,7 @@ between coding-agent sessions; pager-box gives the person running them an inbox.
   compare, described in [A2UI](https://a2ui.org). You see what the session will read before
   it is sent.
 - Past mail of 30 days is grouped by session and shows what you answered. Search covers
-  the inbox and past mail.
+  the inbox and past mail, including the labels 진행, 실패, 결과 and 반납.
 - A session can ask for an approval that you sign with Touch ID. pager 0.14 checks it.
 - An answer is stored once, even if the app or pager is stopped halfway.
 
@@ -43,6 +43,7 @@ pager send me "Hello" --human
 | --- | --- |
 | J, K | Next, previous mail |
 | R | Write an answer |
+| Shift+J, Shift+K | Open the next or previous inbox row and focus its reply field. Double-click a row to do the same |
 | ⌘↩ | Send. In a dialog, close it first |
 | E | Close the mail without an answer, or every notice in a merged row. An answer you began stays |
 | ⌘F | Search |
@@ -81,7 +82,9 @@ scripts/check.sh
 ```
 
 `cargo run --features driver` with `GPUI_KIT_DRIVER=stdin` lets a script operate a
-debug build.
+debug build. On a Mac with Metal, `scripts/preview.sh` captures that build with sample
+mail and an unsent reply in `dist/`. On Linux, `scripts/check.sh` checks formatting, layers,
+mail and storage without a desktop. The macOS jobs run the full app tests and build the bundle.
 
 ## License
 

@@ -22,7 +22,8 @@ scripts/check.sh --fast   # format, lints, layers
 scripts/check.sh          # the same, and every test
 ```
 
-CI runs the second one and builds the app. Each clone turns on the hook that runs it before a
+On Linux the script uses the portable tests for the domain, storage and layer rules.
+The macOS CI runs the full suite and builds the app. Each clone turns on the hook that runs it before a
 push:
 
 ```sh

@@ -683,6 +683,7 @@ impl Browse {
         let line = |past: &Past| Line {
             sender: past.sender.clone(),
             title: past.title.clone(),
+            event: past.message.label(),
             from: from(&past.sender, &past.machine),
             when: age(past.message.created_at, now, zone),
             open: is_here,

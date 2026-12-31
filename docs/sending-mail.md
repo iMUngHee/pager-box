@@ -11,7 +11,8 @@ MAIL
 )"
 ```
 
-The first line is the title when it has at most 80 characters. The rest is Markdown. Pictures in
+Put the request or result first. Aim for 50 characters. Up to 80, the first line is also
+the heading in the reading pane. A heading marker needs a space, so a leading hashtag stays. The rest is Markdown. Pictures in
 the text stay closed, and a link shows its address before it opens.
 
 ## Questions and reports
@@ -24,7 +25,9 @@ notification:
 pager send me "Release 1.4.2 is out" --kind result
 ```
 
-`--kind release` does the same. A message with a button that answers is always a question.
+The list and search use 진행 for `update`, 실패 for `failure`, 결과 for `result` and 반납
+for `release` (returning a resource). Like a result, a release normally needs no answer.
+Approval requests have their own label. A message with a button that answers is always a question.
 
 The answer arrives as ordinary pager mail from `me`. It begins with the choice in words, then what
 the person wrote. When a button was pressed, an `a2ui` block follows with the action and its

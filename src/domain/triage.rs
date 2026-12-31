@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::domain::approval;
-use crate::domain::message::{Message, Origin};
+use crate::domain::message::{Event, Message, Origin};
 use crate::domain::surface::{Surface, split_body};
 
 /// A longer first line is a paragraph, not a title.
@@ -62,7 +62,7 @@ impl Mail {
         // Only the sender knows whether it waits. A question missed among the
         // notices costs more than a notice among the questions, so everything
         // it does not mark as a report is a question.
-        let reports = matches!(message.event_kind.as_str(), "result" | "release");
+        let reports = matches!(message.event_kind, Event::Result | Event::Release);
         let asks = message.approval_wanted
             || unreadable.is_some()
             || surface
@@ -80,7 +80,7 @@ impl Mail {
             &text
         };
         let (first, rest) = start.split_once('\n').unwrap_or((start, ""));
-        let first = without_marks(first.trim_start_matches('#').trim());
+        let first = without_marks(heading_text(first));
         let short =
             !message.approval_wanted && !first.is_empty() && first.chars().count() <= MAX_HEADING;
         let title = Some(first.clone())
@@ -122,6 +122,17 @@ impl Mail {
     }
 }
 
+/// A Markdown heading needs a separator. Keep a reference such as a hashtag.
+fn heading_text(line: &str) -> &str {
+    let line = line.trim();
+    let rest = line.trim_start_matches('#');
+    if (1..=6).contains(&(line.len() - rest.len())) && rest.starts_with([' ', '\t']) {
+        rest.trim_start()
+    } else {
+        line
+    }
+}
+
 /// `line` without the Markdown marks that a title does not draw.
 fn without_marks(line: &str) -> String {
     let mut line = line.to_owned();
@@ -155,7 +166,7 @@ mod tests {
 
     fn mail(event_kind: &str, body: &str) -> Mail {
         Mail::new(Message {
-            event_kind: event_kind.into(),
+            event_kind: serde_json::from_value(event_kind.into()).unwrap(),
             ..message(body)
         })
     }
@@ -165,10 +176,11 @@ mod tests {
         let body = "# **지울까요?**\u{202e}\n```a2ui\n[]\n```";
         let mail = Mail::new(Message {
             approval_wanted: true,
-            event_kind: "result".into(),
+            event_kind: Event::Result,
             ..message(body)
         });
         assert_eq!(mail.kind, Kind::Question);
+        assert_eq!(mail.message.label(), "승인 요청");
         assert_eq!(mail.text, body.replace('\u{202e}', "‹U+202E›"));
         assert!(mail.heading.is_none() && mail.surface.is_none());
         assert_eq!(mail.title, "지울까요?‹U+202E›");
@@ -188,6 +200,18 @@ mod tests {
         ] {
             assert_eq!(mail(event_kind, body).kind, kind, "{event_kind} {body}");
         }
+    }
+
+    #[test]
+    fn a_reference_is_part_of_the_title_even_after_heading_marks() {
+        for line in ["#42 확인해 주세요", "#배포", "####### 제목", "##", "#"] {
+            let item = mail("update", line);
+            assert_eq!(item.title, line);
+            assert_eq!(item.heading.as_deref(), Some(line));
+        }
+        let item = mail("update", "## #42 확인해 주세요\r\n근거");
+        assert_eq!(item.title, "#42 확인해 주세요");
+        assert_eq!(item.text, "근거");
     }
 
     #[test]

@@ -56,7 +56,7 @@ mod tests {
         let mut message = message(&format!("{id}"));
         message.id = id;
         message.origin.id = id;
-        message.event_kind = "result".into();
+        message.event_kind = crate::domain::message::Event::Result;
         message.reply_session = Some(session.into());
         Mail::new(message)
     }

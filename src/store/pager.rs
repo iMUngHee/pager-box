@@ -477,7 +477,7 @@ printf '"}]'"#,
         let listed = pager.list().unwrap();
         assert_eq!(listed[0].body.len(), 1_000_000);
         assert_eq!(listed[0].origin.id, 9);
-        assert_eq!(listed[0].event_kind, "result");
+        assert_eq!(listed[0].event_kind, crate::domain::message::Event::Result);
         assert_eq!(listed[0].created_at.to_string(), "2026-12-23T06:48:31.413Z");
     }
 

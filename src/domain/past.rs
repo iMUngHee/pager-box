@@ -111,7 +111,12 @@ impl Query {
 fn haystack(mail: &Mail) -> String {
     let surface = mail.surface.as_ref();
     let texts = surface.map(|surface| surface.borrow().texts());
-    let mut parts = vec![mail.sender(), mail.title.clone(), mail.text.clone()];
+    let mut parts = vec![
+        mail.message.label().to_owned(),
+        mail.sender(),
+        mail.title.clone(),
+        mail.text.clone(),
+    ];
     parts.extend(texts.unwrap_or_default());
     parts.join("\n").to_lowercase()
 }
@@ -149,6 +154,22 @@ mod tests {
             .map(|(_, mails)| mails.iter().map(|mail| mail.title.clone()).collect())
             .collect();
         assert_eq!(sessions, [vec!["5", "3"], vec!["4"], vec!["q"], vec!["1"]]);
+    }
+
+    #[test]
+    fn a_kind_is_searchable_before_and_after_answering() {
+        for (kind, label) in [
+            ("update", "진행"),
+            ("failure", "실패"),
+            ("result", "결과"),
+            ("release", "반납"),
+        ] {
+            let mut item = message("#42 빌드");
+            item.event_kind = serde_json::from_value(kind.into()).unwrap();
+            let query = Query::new(&format!("{label} #42"));
+            assert!(query.finds_mail(&Mail::new(item.clone())), "{kind}");
+            assert!(query.finds(&Past::new(item)), "{kind}");
+        }
     }
 
     #[test]

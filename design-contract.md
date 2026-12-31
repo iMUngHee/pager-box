@@ -4,12 +4,12 @@
 
 - Covers the whole pager-box app: menu bar item, notifications, main window, and every
   component an agent may place in a message. No parent contract.
-- Medium: macOS desktop app. Toolkit: GPUI 0.3 through `gpui-kit` 1.1 with
-  gpui-component 1.1.
+- Medium: macOS desktop app. Toolkit: GPUI 0.3 through `gpui-kit` 1.2 with
+  gpui-component 1.2.
 - Host ceiling: no native vibrancy sheets, no web view, no video or audio playback; shadows,
   gradients, rounded clipping, custom fonts and per-pixel positioning are all available.
   The basic A2UI parts Video and AudioPlayer are shown as a file row.
-- Last updated: 2026-12-23. Depth: App.
+- Last updated: 2026-12-31. Depth: App.
 
 ## Surface Type & Craft Profile
 
@@ -266,6 +266,11 @@ yet settled. "Sampled" means read from the pixels of `linear-home.png`.
 | Motion | switch and progress only, 150 ms; nothing moves when mail arrives | derived |
 
 ## Component Rules
+
+- Keep the first line for the title. The sender’s event label sits with the metadata and
+  is searchable. Approval takes precedence. A merged row names its newest event.
+- Shift+J/K in the inbox list and a double-click open a row for writing when it accepts
+  replies. Neither action sends anything. At the end of the list the focus stays put.
 
 - Every part sits in the raised block with one line around it; titles of groups are 13
   semibold above the block, with the value or hint in secondary text beside them.

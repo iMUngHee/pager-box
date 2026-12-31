@@ -13,15 +13,29 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rustup installs the version pinned in rust-toolchain.toml.
       - run: rustup show active-toolchain || rustup toolchain install
       - run: scripts/check.sh
+      - name: Preview the inbox and a draft on a Metal host
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 15
+        run: |
+          if swift -e 'import Metal; import Darwin; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
+            scripts/preview.sh
+          else
+            echo "::notice::No Metal device for GPUI screenshots"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request' && hashFiles('dist/*.png') != ''
+        with:
+          name: inbox-preview
+          path: dist/*.png
 
   bundle:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain || rustup toolchain install
       - run: scripts/bundle.sh
